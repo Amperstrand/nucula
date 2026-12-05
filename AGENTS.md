@@ -6,6 +6,15 @@ rig (`rig/`) that drives the hardware against a LAN micronuts-mint.
 Full picture: `rig/README.md`, `docs/ROADMAP-AND-CONTRIBUTION.md`,
 rig plan on GitHub issue Amperstrand/nucula#1.
 
+## CI does not run automatically (owner decision, 2026-12-04)
+
+There are **no self-hosted runners** (`bench`, `legion-vm` were removed) and `hil.yml`
+is disabled. `fuzz-nightly` runs on GitHub's runners. Tests that need the bench are run **by hand**, from a bench session.
+Do not restart, re-register, repair or re-enable a runner or that workflow — not to
+fix a red run, not to get a nightly green. Any CI that ever runs on our hardware again
+must be **manually approved AND manually triggered**. GitHub-hosted workflows are
+unchanged.
+
 ## The ACR1252U wedge — read before touching the reader
 
 **CONFIRMED TRIGGER (instrumented 2026-09-07): rapid sequential CE-data
