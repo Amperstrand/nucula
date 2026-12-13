@@ -278,7 +278,9 @@ static esp_err_t nci_set_config_cmd(nci_context_t *ctx, const char *name,
 }
 
 // Diagnostic only: report what the chip powered up with for the two
-// RATS bytes the firmware overrides below. Never fatal.
+// RATS bytes the firmware overrides below. Never fatal. Logged at
+// warning level on purpose: it happens during boot, before the console
+// can raise the log level, and at info level it would never be seen.
 static void nci_log_rats_defaults(nci_context_t *ctx)
 {
     const uint8_t cmd[] = {0x20, NCI_OID_CORE_GET_CONFIG, 0x03, 0x02,
@@ -304,7 +306,8 @@ static void nci_log_rats_defaults(nci_context_t *ctx)
         }
         pos += 2 + len;
     }
-    ESP_LOGI(TAG, "chip RATS defaults: TB1=%s TC1=%s", tb1, tc1);
+    ESP_LOGW(TAG, "chip RATS defaults: TB1=%s TC1=%s (firmware sends TB1=0x80)",
+             tb1, tc1);
 }
 
 esp_err_t nci_configure_settings(nci_context_t *ctx)
