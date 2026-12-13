@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "ndef.hpp"
+#include "nci_proto.h"
 
 void ndef_test_reset(void);
 
@@ -592,6 +593,116 @@ int main()
                rf.sw() == 0x9000 && rf.data_len() == sizeof(expected_hdr) + strlen(creq) &&
                memcmp(rf.data(), expected_hdr, sizeof(expected_hdr)) == 0 &&
                memcmp(rf.data() + sizeof(expected_hdr), creq, strlen(creq)) == 0);
+    }
+
+    // SELECT AID keeps its original prefix match: the canonical 13-byte
+    // form (Le=0x00) and the extended-Le form are both accepted.
+    {
+        ndef_test_reset();
+        ndef_set_message("sel-aid");
+        const uint8_t sel_aid_ext_le[] = {
+            0x00, 0xA4, 0x04, 0x00, 0x07,
+            0xD2, 0x76, 0x00, 0x00, 0x85, 0x01, 0x01, 0x00, 0x00, 0x00
+        };
+        expect("SELECT AID canonical form -> 9000",
+               apdu(SEL_AID, sizeof(SEL_AID)).sw() == 0x9000);
+        expect("SELECT AID extended Le form -> 9000",
+               apdu(sel_aid_ext_le, sizeof(sel_aid_ext_le)).sw() == 0x9000);
+    }
+
+    // ------------------------------------------------------------------
+    // NCI 2.0 T4T card-emulation config bytes and deactivation classifier.
+    // ------------------------------------------------------------------
+    {
+        expect("NCI LI_A_RATS_TB1 uses param ID 0x58, FWI=8 (0x80)",
+               nci_cmd_set_rats_tb1[0] == 0x20 && nci_cmd_set_rats_tb1[1] == 0x02 &&
+               nci_cmd_set_rats_tb1[2] == 0x04 && nci_cmd_set_rats_tb1[3] == 0x01 &&
+               nci_cmd_set_rats_tb1[4] == 0x58 && nci_cmd_set_rats_tb1[5] == 0x01 &&
+               nci_cmd_set_rats_tb1[6] == 0x80);
+        expect("NCI LI_A_RATS_TC1 uses param ID 0x5C, val 0x00",
+               nci_cmd_set_rats_tc1[0] == 0x20 && nci_cmd_set_rats_tc1[1] == 0x02 &&
+               nci_cmd_set_rats_tc1[2] == 0x04 && nci_cmd_set_rats_tc1[3] == 0x01 &&
+               nci_cmd_set_rats_tc1[4] == 0x5C && nci_cmd_set_rats_tc1[5] == 0x01 &&
+               nci_cmd_set_rats_tc1[6] == 0x00);
+        expect("NCI LI_A_HIST_BY uses param ID 0x59",
+               nci_cmd_set_hist_by[4] == 0x59 && nci_cmd_set_hist_by[5] == 0x03);
+        expect("NCI LA_SEL_INFO uses param ID 0x32, SAK 0x20",
+               nci_cmd_set_sel_info[4] == 0x32 && nci_cmd_set_sel_info[6] == 0x20);
+        expect("NCI RF_DISCOVER_MAP routes ISO-DEP listen to ISO-DEP intf",
+               nci_cmd_discover_map[0] == 0x21 && nci_cmd_discover_map[1] == 0x00 &&
+               nci_cmd_discover_map[4] == 0x04 && nci_cmd_discover_map[5] == 0x02 &&
+               nci_cmd_discover_map[6] == 0x02);
+        expect("NCI RF_SET_LISTEN_MODE_ROUTING: 1 entry, ISO-DEP -> DH (as shipped)",
+               nci_cmd_set_listen_routing[0] == 0x21 && nci_cmd_set_listen_routing[1] == 0x01 &&
+               nci_cmd_set_listen_routing[2] == 0x07 && nci_cmd_set_listen_routing[3] == 0x00 &&
+               nci_cmd_set_listen_routing[4] == 0x01 && nci_cmd_set_listen_routing[5] == 0x01 &&
+               nci_cmd_set_listen_routing[6] == 0x03 && nci_cmd_set_listen_routing[7] == 0x00 &&
+               nci_cmd_set_listen_routing[8] == 0x01 && nci_cmd_set_listen_routing[9] == 0x04);
+        expect("NCI RF_DISCOVER passive NFC-A listen",
+               nci_cmd_discover_cardemu[0] == 0x21 && nci_cmd_discover_cardemu[1] == 0x03 &&
+               nci_cmd_discover_cardemu[4] == 0x80 && nci_cmd_discover_cardemu[5] == 0x01);
+        expect("NCI RF_DEACTIVATE idle command bytes",
+               nci_cmd_deactivate_idle[0] == 0x21 && nci_cmd_deactivate_idle[1] == 0x06 &&
+               nci_cmd_deactivate_idle[2] == 0x01 && nci_cmd_deactivate_idle[3] == 0x00);
+
+        expect("deactivate classify: IDLE -> RESTART",
+               nci_classify_deactivate(NCI_DEACT_TYPE_IDLE) == NCI_DEACT_ACTION_RESTART);
+        expect("deactivate classify: SLEEP -> WAIT_SLEEP",
+               nci_classify_deactivate(NCI_DEACT_TYPE_SLEEP) == NCI_DEACT_ACTION_WAIT_SLEEP);
+        expect("deactivate classify: SLEEP_AF -> WAIT_SLEEP",
+               nci_classify_deactivate(NCI_DEACT_TYPE_SLEEP_AF) == NCI_DEACT_ACTION_WAIT_SLEEP);
+        expect("deactivate classify: DISCOVERY -> NONE",
+               nci_classify_deactivate(NCI_DEACT_TYPE_DISCOVERY) == NCI_DEACT_ACTION_NONE);
+        expect("deactivate classify: unknown -> RESTART",
+               nci_classify_deactivate(0xFF) == NCI_DEACT_ACTION_RESTART);
+        expect("deactivate names non-empty",
+               strcmp(nci_deact_type_name(NCI_DEACT_TYPE_SLEEP), "sleep") == 0 &&
+               strcmp(nci_deact_reason_name(NCI_DEACT_REASON_DH), "dh") == 0 &&
+                strcmp(nci_deact_reason_name(NCI_DEACT_REASON_RF_LOSS), "rf_loss") == 0);
+
+        const uint64_t limit = (uint64_t)NCI_SLEEP_RECOVERY_MS * 1000;
+        expect("sleep recovery: not due while not asleep",
+               !nci_sleep_recovery_due(9000000, 0, limit));
+        expect("sleep recovery: not due before NCI_SLEEP_RECOVERY_MS",
+               !nci_sleep_recovery_due(1000000 + limit - 1, 1000000, limit));
+        expect("sleep recovery: due at NCI_SLEEP_RECOVERY_MS",
+               nci_sleep_recovery_due(1000000 + limit, 1000000, limit));
+        expect("sleep recovery: never due on a clock that went backwards",
+               !nci_sleep_recovery_due(500, 1000, limit));
+
+        nci_trace_limiter_t lim = {};
+        uint32_t sup = 99;
+        bool burst_ok = true;
+        for (uint32_t i = 0; i < NCI_TRACE_MAX_PER_WINDOW; i++) {
+            if (!nci_trace_allow(&lim, 1000 + i, &sup) || sup != 0)
+                burst_ok = false;
+        }
+        expect("trace limiter allows up to NCI_TRACE_MAX_PER_WINDOW in 1s", burst_ok);
+
+        bool capped_ok = true;
+        for (uint32_t i = 0; i < 5; i++) {
+            if (nci_trace_allow(&lim, 1500 + i, &sup) || sup != 0)
+                capped_ok = false;
+        }
+        expect("trace limiter suppresses excess frames within window", capped_ok);
+
+        expect("trace limiter resets on next window and reports suppressed count",
+               nci_trace_allow(&lim, 2000, &sup) && sup == 5);
+        expect("trace limiter handles backwards timestamp safely",
+               nci_trace_allow(&lim, 500, &sup) && sup == 0);
+
+        char hexbuf[64];
+        const uint8_t sample[] = {0x61, 0x06, 0x02, 0x01, 0x00};
+        size_t nhex = nci_format_hex(sample, sizeof(sample), 64, hexbuf, sizeof(hexbuf));
+        expect("nci_format_hex formats exact uppercase hex",
+               nhex == 14 && strcmp(hexbuf, "61 06 02 01 00") == 0);
+        nci_format_hex(sample, sizeof(sample), 3, hexbuf, sizeof(hexbuf));
+        expect("nci_format_hex truncates at max_bytes with ellipsis",
+               strcmp(hexbuf, "61 06 02...") == 0);
+        char tiny[8];
+        nci_format_hex(sample, sizeof(sample), 64, tiny, sizeof(tiny));
+        expect("nci_format_hex respects small output buffer",
+               strlen(tiny) < sizeof(tiny) && strstr(tiny, "...") != nullptr);
     }
 
     printf("\n%s (%d nfc test(s) failed)\n", g_failed ? "FAILED" : "ALL PASS", g_failed);

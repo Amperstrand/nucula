@@ -1,3 +1,6 @@
+// Keep this file's debug-level lines in the image so the console
+// `log d` command can switch them on at runtime.
+#define LOG_LOCAL_LEVEL ESP_LOG_DEBUG
 #include "sdkconfig.h"
 
 // Card-emulation frontend for boards with a PN7160. The reader-mode
@@ -194,8 +197,14 @@ static void nfc_task(void *arg)
         start = params->start_us;
     }
 
+    // The tag keeps listening when nothing is presented, so a reader may
+    // have left frames queued since the last run: drop them.
+    nci_flush(&s_nci);
+
     s_state.store(NfcState::waiting);
     ui_show_nfc_status(ui_line1, ui_line2);
+
+    int64_t sleep_since_us = 0;
 
     while (!s_stop_flag.load()) {
         // Timeout check
@@ -212,11 +221,25 @@ static void nfc_task(void *arg)
             break;
         }
 
+        // A reader that put the tag to sleep re-selects it within
+        // milliseconds. If it never does, do not rely on the chip coming
+        // back by itself.
+        if (nci_sleep_recovery_due((uint64_t)esp_timer_get_time(),
+                                   (uint64_t)sleep_since_us,
+                                   (uint64_t)NCI_SLEEP_RECOVERY_MS * 1000)) {
+            ESP_LOGI(TAG, "reader asleep for %u ms, restarting discovery",
+                     NCI_SLEEP_RECOVERY_MS);
+            sleep_since_us = 0;
+            if (nci_restart_discovery(&s_nci) != ESP_OK)
+                ESP_LOGW(TAG, "restart discovery failed");
+        }
+
         // Poll IRQ with 100 ms window so we can also check stop flag / timeout
         if (!nci_poll_frame(&s_nci, 100)) continue;
 
         const uint8_t *frame = nci_frame(&s_nci);
         uint32_t frame_len = nci_frame_len(&s_nci);
+        if (frame_len < 3) continue;
         uint8_t mt  = frame[0];
         uint8_t oid = frame[1];
 
@@ -227,18 +250,44 @@ static void nfc_task(void *arg)
         // Reader detected
         if (mt == (NCI_MT_NTF | NCI_GID_RF) &&
             oid == NCI_RF_INTF_ACTIVATED_NTF) {
-            ESP_LOGI(TAG, "reader detected");
+            uint8_t proto = frame_len > 5 ? frame[5] : 0xFF;
+            uint8_t mode  = frame_len > 6 ? frame[6] : 0xFF;
+            ESP_LOGI(TAG, "reader detected (proto=0x%02X mode=0x%02X)", proto, mode);
+            sleep_since_us = 0;
             s_state.store(NfcState::active);
             ndef_reset_receive();
             continue;
         }
 
-        // Reader removed
+        // Reader deactivated
         if (mt == (NCI_MT_NTF | NCI_GID_RF) && oid == NCI_RF_DEACTIVATE_NTF) {
-            uint8_t dtype = frame_len > 3 ? frame[3] : 0xFF;
-            ESP_LOGI(TAG, "reader removed (type=%d)", dtype);
-            if (dtype != 3 && nci_restart_discovery(&s_nci) != ESP_OK)
-                ESP_LOGW(TAG, "restart discovery failed");
+            uint8_t dtype  = frame_len > 3 ? frame[3] : 0xFF;
+            uint8_t reason = frame_len > 4 ? frame[4] : 0xFF;
+            nci_deact_action_t act = nci_classify_deactivate(dtype);
+            if (act == NCI_DEACT_ACTION_WAIT_SLEEP) {
+                // The reader asked for sleep: that is its own re-select
+                // step, not a departure. Discovery is still running, so
+                // leave the link alone and wait to be re-activated.
+                ESP_LOGI(TAG, "reader sleep (type=%u/%s reason=%u/%s)",
+                         dtype, nci_deact_type_name(dtype),
+                         reason, nci_deact_reason_name(reason));
+                sleep_since_us = esp_timer_get_time();
+                if (!is_request || !s_rx.received) {
+                    s_state.store(NfcState::waiting);
+                }
+                continue;
+            }
+            sleep_since_us = 0;
+            ESP_LOGI(TAG, "reader removed (type=%u/%s reason=%u/%s)",
+                     dtype, nci_deact_type_name(dtype),
+                     reason, nci_deact_reason_name(reason));
+            if (act == NCI_DEACT_ACTION_RESTART) {
+                esp_err_t derr = (dtype == NCI_DEACT_TYPE_IDLE)
+                    ? nci_start_discovery_cardemu(&s_nci)
+                    : nci_restart_discovery(&s_nci);
+                if (derr != ESP_OK)
+                    ESP_LOGW(TAG, "restart discovery failed");
+            }
             ndef_reset_receive();
             if (!is_request || !s_rx.received) {
                 s_state.store(NfcState::waiting);
@@ -250,6 +299,8 @@ static void nfc_task(void *arg)
         // DATA packet (conn 0) — APDU from reader
         if (mt == NCI_MT_DATA && oid == 0x00) {
             uint8_t apdu_len = frame[2];
+            if ((uint32_t)apdu_len > frame_len - 3)
+                apdu_len = (uint8_t)(frame_len - 3);
             static uint8_t rsp_buf[NCI_MAX_FRAME_SIZE];
             size_t rsp_len = 0;
 
