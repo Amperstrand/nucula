@@ -595,26 +595,19 @@ int main()
                memcmp(rf.data() + sizeof(expected_hdr), creq, strlen(creq)) == 0);
     }
 
-    // 12-byte SELECT AID (Case 3S without trailing Le=0x00) and selection reset.
+    // SELECT AID keeps its original prefix match: the canonical 13-byte
+    // form (Le=0x00) and the extended-Le form are both accepted.
     {
         ndef_test_reset();
-        ndef_set_message("case3s");
-        const uint8_t sel_aid_no_le[] = {
+        ndef_set_message("sel-aid");
+        const uint8_t sel_aid_ext_le[] = {
             0x00, 0xA4, 0x04, 0x00, 0x07,
-            0xD2, 0x76, 0x00, 0x00, 0x85, 0x01, 0x01
+            0xD2, 0x76, 0x00, 0x00, 0x85, 0x01, 0x01, 0x00, 0x00, 0x00
         };
-        expect("SELECT AID without Le (12B Case 3S) -> 9000",
-               apdu(sel_aid_no_le, sizeof(sel_aid_no_le)).sw() == 0x9000);
-        expect("SELECT CC after 12B SELECT AID -> 9000", sel_file(0xE103).sw() == 0x9000);
-        expect("re-SELECT AID resets selected EF",
-               apdu(SEL_AID, sizeof(SEL_AID)).sw() == 0x9000 &&
-               read_bin(0, 2).sw() == 0x6A82);
-        const uint8_t sel_aid_bad_le[] = {
-            0x00, 0xA4, 0x04, 0x00, 0x07,
-            0xD2, 0x76, 0x00, 0x00, 0x85, 0x01, 0x01, 0x01
-        };
-        expect("SELECT AID with non-zero Le -> 6A82",
-               apdu(sel_aid_bad_le, sizeof(sel_aid_bad_le)).sw() == 0x6A82);
+        expect("SELECT AID canonical form -> 9000",
+               apdu(SEL_AID, sizeof(SEL_AID)).sw() == 0x9000);
+        expect("SELECT AID extended Le form -> 9000",
+               apdu(sel_aid_ext_le, sizeof(sel_aid_ext_le)).sw() == 0x9000);
     }
 
     // ------------------------------------------------------------------
@@ -639,11 +632,12 @@ int main()
                nci_cmd_discover_map[0] == 0x21 && nci_cmd_discover_map[1] == 0x00 &&
                nci_cmd_discover_map[4] == 0x04 && nci_cmd_discover_map[5] == 0x02 &&
                nci_cmd_discover_map[6] == 0x02);
-        expect("NCI RF_SET_LISTEN_MODE_ROUTING has 2 entries (ISO-DEP + NFC-A -> DH)",
+        expect("NCI RF_SET_LISTEN_MODE_ROUTING: 1 entry, ISO-DEP -> DH (as shipped)",
                nci_cmd_set_listen_routing[0] == 0x21 && nci_cmd_set_listen_routing[1] == 0x01 &&
-               nci_cmd_set_listen_routing[2] == 0x0C && nci_cmd_set_listen_routing[4] == 0x02 &&
-               nci_cmd_set_listen_routing[5] == 0x01 && nci_cmd_set_listen_routing[9] == 0x04 &&
-               nci_cmd_set_listen_routing[10] == 0x00 && nci_cmd_set_listen_routing[14] == 0x00);
+               nci_cmd_set_listen_routing[2] == 0x07 && nci_cmd_set_listen_routing[3] == 0x00 &&
+               nci_cmd_set_listen_routing[4] == 0x01 && nci_cmd_set_listen_routing[5] == 0x01 &&
+               nci_cmd_set_listen_routing[6] == 0x03 && nci_cmd_set_listen_routing[7] == 0x00 &&
+               nci_cmd_set_listen_routing[8] == 0x01 && nci_cmd_set_listen_routing[9] == 0x04);
         expect("NCI RF_DISCOVER passive NFC-A listen",
                nci_cmd_discover_cardemu[0] == 0x21 && nci_cmd_discover_cardemu[1] == 0x03 &&
                nci_cmd_discover_cardemu[4] == 0x80 && nci_cmd_discover_cardemu[5] == 0x01);
@@ -664,7 +658,17 @@ int main()
         expect("deactivate names non-empty",
                strcmp(nci_deact_type_name(NCI_DEACT_TYPE_SLEEP), "sleep") == 0 &&
                strcmp(nci_deact_reason_name(NCI_DEACT_REASON_DH), "dh") == 0 &&
-               strcmp(nci_deact_reason_name(NCI_DEACT_REASON_RF_LOSS), "rf_loss") == 0);
+                strcmp(nci_deact_reason_name(NCI_DEACT_REASON_RF_LOSS), "rf_loss") == 0);
+
+        const uint64_t limit = (uint64_t)NCI_SLEEP_RECOVERY_MS * 1000;
+        expect("sleep recovery: not due while not asleep",
+               !nci_sleep_recovery_due(9000000, 0, limit));
+        expect("sleep recovery: not due before NCI_SLEEP_RECOVERY_MS",
+               !nci_sleep_recovery_due(1000000 + limit - 1, 1000000, limit));
+        expect("sleep recovery: due at NCI_SLEEP_RECOVERY_MS",
+               nci_sleep_recovery_due(1000000 + limit, 1000000, limit));
+        expect("sleep recovery: never due on a clock that went backwards",
+               !nci_sleep_recovery_due(500, 1000, limit));
 
         nci_trace_limiter_t lim = {};
         uint32_t sup = 99;

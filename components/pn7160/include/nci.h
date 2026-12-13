@@ -116,6 +116,7 @@ esp_err_t nci_configure_settings(nci_context_t *ctx);
 esp_err_t nci_configure_cardemu_mode(nci_context_t *ctx);
 esp_err_t nci_start_discovery_cardemu(nci_context_t *ctx);
 esp_err_t nci_stop_discovery(nci_context_t *ctx);
+void nci_flush(nci_context_t *ctx);
 
 esp_err_t nci_setup_cardemu(nci_context_t *ctx, i2c_master_bus_handle_t bus);
 

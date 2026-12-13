@@ -5,6 +5,7 @@
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include <stdio.h>
 #include <string.h>
 
 #define TAG "nci"
@@ -276,10 +277,42 @@ static esp_err_t nci_set_config_cmd(nci_context_t *ctx, const char *name,
     return ESP_OK;
 }
 
+// Diagnostic only: report what the chip powered up with for the two
+// RATS bytes the firmware overrides below. Never fatal.
+static void nci_log_rats_defaults(nci_context_t *ctx)
+{
+    const uint8_t cmd[] = {0x20, NCI_OID_CORE_GET_CONFIG, 0x03, 0x02,
+                           NCI_CFG_LI_A_RATS_TB1, NCI_CFG_LI_A_RATS_TC1};
+    if (nci_transceive(ctx, cmd, sizeof(cmd), 200) != ESP_OK)
+        return;
+
+    const uint8_t *r = ctx->rx_buf;
+    uint32_t n = ctx->rx_len;
+    if (n < 5 || r[0] != (NCI_MT_RSP | NCI_GID_CORE) ||
+        r[1] != NCI_OID_CORE_GET_CONFIG || r[3] != 0x00)
+        return;
+
+    char tb1[8] = "n/a", tc1[8] = "n/a";
+    uint32_t pos = 5;                        // past Num_of_Parameters
+    for (uint32_t i = 0; i < r[4] && pos + 2 <= n; i++) {
+        uint8_t id = r[pos], len = r[pos + 1];
+        if (pos + 2 + len > n)
+            break;
+        if (len == 1) {
+            if (id == NCI_CFG_LI_A_RATS_TB1) snprintf(tb1, sizeof(tb1), "0x%02X", r[pos + 2]);
+            if (id == NCI_CFG_LI_A_RATS_TC1) snprintf(tc1, sizeof(tc1), "0x%02X", r[pos + 2]);
+        }
+        pos += 2 + len;
+    }
+    ESP_LOGI(TAG, "chip RATS defaults: TB1=%s TC1=%s", tb1, tc1);
+}
+
 esp_err_t nci_configure_settings(nci_context_t *ctx)
 {
     ESP_LOGI(TAG, "configure settings");
     esp_err_t ret;
+
+    nci_log_rats_defaults(ctx);
 
     const uint8_t total_dur[] = {0x20, 0x02, 0x05, 0x01, 0x00, 0x02, 0xFE, 0x01};
     ret = nci_set_config_cmd(ctx, "TOTAL_DURATION", total_dur, sizeof(total_dur), true);
@@ -354,47 +387,58 @@ static void nci_drain_pending(nci_context_t *ctx, int max_frames, uint32_t wait_
     }
 }
 
+// Wait for the response to an RF command; notifications queued ahead
+// of it are discarded.
+static esp_err_t nci_await_rsp(nci_context_t *ctx, uint8_t oid, uint32_t timeout_ms)
+{
+    for (int i = 0; i < 4; i++) {
+        if (!nci_wait_for_irq(timeout_ms))
+            return ESP_ERR_TIMEOUT;
+        esp_err_t ret = nci_read(ctx, ctx->rx_buf, &ctx->rx_len);
+        if (ret != ESP_OK)
+            return ret;
+        if (ctx->rx_len >= 4 &&
+            ctx->rx_buf[0] == (NCI_MT_RSP | NCI_GID_RF) &&
+            ctx->rx_buf[1] == oid)
+            return ESP_OK;
+    }
+    return ESP_ERR_INVALID_RESPONSE;
+}
+
 esp_err_t nci_stop_discovery(nci_context_t *ctx)
 {
     esp_err_t ret = nci_write(ctx, nci_cmd_deactivate_idle,
                               sizeof(nci_cmd_deactivate_idle));
     if (ret != ESP_OK)
         return ret;
-    for (int i = 0; i < 10; i++) {
-        if (!nci_wait_for_irq(200))
-            break;
-        if (nci_read(ctx, ctx->rx_buf, &ctx->rx_len) != ESP_OK)
-            break;
-        if (ctx->rx_len >= 4 &&
-            ctx->rx_buf[0] == (NCI_MT_RSP | NCI_GID_RF) &&
-            ctx->rx_buf[1] == NCI_OID_RF_DEACTIVATE)
-            break;
-    }
-    nci_drain_pending(ctx, 3, 20);
+    ret = nci_await_rsp(ctx, NCI_OID_RF_DEACTIVATE, 50);
+    if (ret != ESP_OK)
+        ESP_LOGW(TAG, "RF_DEACTIVATE: no response (%s)", esp_err_to_name(ret));
+    // The matching RF_DEACTIVATE_NTF (type idle) must not leak into the
+    // event loop, where it would read as a reader-driven deactivation.
+    nci_drain_pending(ctx, 2, 10);
     return ESP_OK;
 }
 
 static esp_err_t nci_send_discover(nci_context_t *ctx, uint8_t *status_out)
 {
     *status_out = 0xFF;
-    esp_err_t ret = nci_write(ctx, nci_cmd_discover_cardemu,
-                              sizeof(nci_cmd_discover_cardemu));
-    if (ret != ESP_OK)
-        return ret;
-    for (int i = 0; i < 5; i++) {
-        if (!nci_wait_for_irq(500))
-            return ESP_ERR_TIMEOUT;
-        ret = nci_read(ctx, ctx->rx_buf, &ctx->rx_len);
-        if (ret != ESP_OK)
-            return ret;
-        if (ctx->rx_len >= 4 &&
-            ctx->rx_buf[0] == (NCI_MT_RSP | NCI_GID_RF) &&
-            ctx->rx_buf[1] == NCI_OID_RF_DISCOVER) {
+    esp_err_t ret = ESP_FAIL;
+    for (int attempt = 1; attempt <= 3; attempt++) {
+        ret = nci_write(ctx, nci_cmd_discover_cardemu,
+                        sizeof(nci_cmd_discover_cardemu));
+        if (ret == ESP_OK)
+            ret = nci_await_rsp(ctx, NCI_OID_RF_DISCOVER, 100);
+        if (ret == ESP_OK) {
             *status_out = ctx->rx_buf[3];
             return ESP_OK;
         }
+        // The NFCC can refuse a frame while it wakes from standby
+        // (enabled above), so send the whole frame again.
+        ESP_LOGW(TAG, "RF_DISCOVER attempt %d: %s", attempt, esp_err_to_name(ret));
+        vTaskDelay(pdMS_TO_TICKS(20));
     }
-    return ESP_ERR_INVALID_RESPONSE;
+    return ret;
 }
 
 esp_err_t nci_start_discovery_cardemu(nci_context_t *ctx)
@@ -405,7 +449,7 @@ esp_err_t nci_start_discovery_cardemu(nci_context_t *ctx)
            sizeof(nci_cmd_discover_cardemu));
     ctx->discovery_cmd_len = sizeof(nci_cmd_discover_cardemu);
 
-    nci_drain_pending(ctx, 5, 10);
+    nci_drain_pending(ctx, 8, 5);
 
     uint8_t status = 0xFF;
     esp_err_t ret = nci_send_discover(ctx, &status);
@@ -437,10 +481,19 @@ esp_err_t nci_setup_cardemu(nci_context_t *ctx, i2c_master_bus_handle_t bus)
     if ((ret = nci_core_init(ctx))              != ESP_OK) return ret;
     if ((ret = nci_configure_settings(ctx))     != ESP_OK) return ret;
     if ((ret = nci_configure_cardemu_mode(ctx)) != ESP_OK) return ret;
+    if ((ret = nci_start_discovery_cardemu(ctx)) != ESP_OK) return ret;
     return ESP_OK;
 }
 
 // --- Steady-state API ------------------------------------------------------
+
+// Discard whatever the NFCC still has queued for the host. The tag keeps
+// listening between presentations, so frames from a reader that tapped
+// while nothing was running can be waiting when a presentation starts.
+void nci_flush(nci_context_t *ctx)
+{
+    nci_drain_pending(ctx, 16, 5);
+}
 
 bool nci_poll_frame(nci_context_t *ctx, uint32_t timeout_ms)
 {

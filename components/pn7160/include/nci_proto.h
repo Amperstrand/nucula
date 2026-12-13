@@ -47,11 +47,18 @@ extern const uint8_t nci_cmd_set_rats_tc1[7];
 extern const uint8_t nci_cmd_set_hist_by[9];
 extern const uint8_t nci_cmd_discover_map[7];
 extern const uint8_t nci_cmd_set_sel_info[7];
-extern const uint8_t nci_cmd_set_listen_routing[15];
+extern const uint8_t nci_cmd_set_listen_routing[10];
 extern const uint8_t nci_cmd_discover_cardemu[6];
 extern const uint8_t nci_cmd_deactivate_idle[4];
 
+// A reader that put the tag to sleep normally re-selects it within
+// milliseconds. If nothing has been heard for this long, discovery is
+// restarted so a tag that never woke up cannot stay deaf.
+#define NCI_SLEEP_RECOVERY_MS 2000u
+
 nci_deact_action_t nci_classify_deactivate(uint8_t dtype);
+bool nci_sleep_recovery_due(uint64_t now_us, uint64_t sleep_since_us,
+                            uint64_t limit_us);
 const char *nci_deact_type_name(uint8_t dtype);
 const char *nci_deact_reason_name(uint8_t reason);
 

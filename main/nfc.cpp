@@ -1,3 +1,6 @@
+// Keep this file's debug-level lines in the image so the console
+// `log d` command can switch them on at runtime.
+#define LOG_LOCAL_LEVEL ESP_LOG_DEBUG
 #include "sdkconfig.h"
 
 // Card-emulation frontend for boards with a PN7160. The reader-mode
@@ -23,7 +26,6 @@
 #include <string>
 #include <vector>
 #include <atomic>
-#define LOG_LOCAL_LEVEL ESP_LOG_DEBUG
 #include <esp_log.h>
 #include <esp_timer.h>
 #include <freertos/FreeRTOS.h>
@@ -195,24 +197,14 @@ static void nfc_task(void *arg)
         start = params->start_us;
     }
 
-    if (nci_start_discovery_cardemu(&s_nci) != ESP_OK) {
-        ESP_LOGE(TAG, "failed to start NFC discovery");
-        s_state.store(NfcState::error);
-        ui_show_nfc_status("nfc error", "discover failed");
-        if (is_request)
-            wifi_set_low_latency(false);
-        ndef_set_receive_callback(nullptr);
-        ndef_clear_message();
-        clear_session_info();
-        delete params;
-        s_task_handle = nullptr;
-        xSemaphoreGive(s_task_done);
-        vTaskDelete(nullptr);
-        return;
-    }
+    // The tag keeps listening when nothing is presented, so a reader may
+    // have left frames queued since the last run: drop them.
+    nci_flush(&s_nci);
 
     s_state.store(NfcState::waiting);
     ui_show_nfc_status(ui_line1, ui_line2);
+
+    int64_t sleep_since_us = 0;
 
     while (!s_stop_flag.load()) {
         // Timeout check
@@ -227,6 +219,19 @@ static void nfc_task(void *arg)
                 ui_refresh();
             }
             break;
+        }
+
+        // A reader that put the tag to sleep re-selects it within
+        // milliseconds. If it never does, do not rely on the chip coming
+        // back by itself.
+        if (nci_sleep_recovery_due((uint64_t)esp_timer_get_time(),
+                                   (uint64_t)sleep_since_us,
+                                   (uint64_t)NCI_SLEEP_RECOVERY_MS * 1000)) {
+            ESP_LOGI(TAG, "reader asleep for %u ms, restarting discovery",
+                     NCI_SLEEP_RECOVERY_MS);
+            sleep_since_us = 0;
+            if (nci_restart_discovery(&s_nci) != ESP_OK)
+                ESP_LOGW(TAG, "restart discovery failed");
         }
 
         // Poll IRQ with 100 ms window so we can also check stop flag / timeout
@@ -248,6 +253,7 @@ static void nfc_task(void *arg)
             uint8_t proto = frame_len > 5 ? frame[5] : 0xFF;
             uint8_t mode  = frame_len > 6 ? frame[6] : 0xFF;
             ESP_LOGI(TAG, "reader detected (proto=0x%02X mode=0x%02X)", proto, mode);
+            sleep_since_us = 0;
             s_state.store(NfcState::active);
             ndef_reset_receive();
             continue;
@@ -259,14 +265,19 @@ static void nfc_task(void *arg)
             uint8_t reason = frame_len > 4 ? frame[4] : 0xFF;
             nci_deact_action_t act = nci_classify_deactivate(dtype);
             if (act == NCI_DEACT_ACTION_WAIT_SLEEP) {
+                // The reader asked for sleep: that is its own re-select
+                // step, not a departure. Discovery is still running, so
+                // leave the link alone and wait to be re-activated.
                 ESP_LOGI(TAG, "reader sleep (type=%u/%s reason=%u/%s)",
                          dtype, nci_deact_type_name(dtype),
                          reason, nci_deact_reason_name(reason));
+                sleep_since_us = esp_timer_get_time();
                 if (!is_request || !s_rx.received) {
                     s_state.store(NfcState::waiting);
                 }
                 continue;
             }
+            sleep_since_us = 0;
             ESP_LOGI(TAG, "reader removed (type=%u/%s reason=%u/%s)",
                      dtype, nci_deact_type_name(dtype),
                      reason, nci_deact_reason_name(reason));
@@ -339,8 +350,6 @@ static void nfc_task(void *arg)
         ESP_LOGD(TAG, "unhandled NCI: %02X %02X", mt, oid);
     }
 
-    if (nci_stop_discovery(&s_nci) != ESP_OK)
-        ESP_LOGW(TAG, "stop discovery failed");
     if (is_request)
         wifi_set_low_latency(false);
     ndef_set_receive_callback(nullptr);
