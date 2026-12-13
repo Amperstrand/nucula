@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "ndef.hpp"
+#include "nci_proto.h"
 
 void ndef_test_reset(void);
 
@@ -592,6 +593,78 @@ int main()
                rf.sw() == 0x9000 && rf.data_len() == sizeof(expected_hdr) + strlen(creq) &&
                memcmp(rf.data(), expected_hdr, sizeof(expected_hdr)) == 0 &&
                memcmp(rf.data() + sizeof(expected_hdr), creq, strlen(creq)) == 0);
+    }
+
+    // 12-byte SELECT AID (Case 3S without trailing Le=0x00) and selection reset.
+    {
+        ndef_test_reset();
+        ndef_set_message("case3s");
+        const uint8_t sel_aid_no_le[] = {
+            0x00, 0xA4, 0x04, 0x00, 0x07,
+            0xD2, 0x76, 0x00, 0x00, 0x85, 0x01, 0x01
+        };
+        expect("SELECT AID without Le (12B Case 3S) -> 9000",
+               apdu(sel_aid_no_le, sizeof(sel_aid_no_le)).sw() == 0x9000);
+        expect("SELECT CC after 12B SELECT AID -> 9000", sel_file(0xE103).sw() == 0x9000);
+        expect("re-SELECT AID resets selected EF",
+               apdu(SEL_AID, sizeof(SEL_AID)).sw() == 0x9000 &&
+               read_bin(0, 2).sw() == 0x6A82);
+        const uint8_t sel_aid_bad_le[] = {
+            0x00, 0xA4, 0x04, 0x00, 0x07,
+            0xD2, 0x76, 0x00, 0x00, 0x85, 0x01, 0x01, 0x01
+        };
+        expect("SELECT AID with non-zero Le -> 6A82",
+               apdu(sel_aid_bad_le, sizeof(sel_aid_bad_le)).sw() == 0x6A82);
+    }
+
+    // ------------------------------------------------------------------
+    // NCI 2.0 T4T card-emulation config bytes and deactivation classifier.
+    // ------------------------------------------------------------------
+    {
+        expect("NCI LI_A_RATS_TB1 uses param ID 0x58, FWI=8 (0x80)",
+               nci_cmd_set_rats_tb1[0] == 0x20 && nci_cmd_set_rats_tb1[1] == 0x02 &&
+               nci_cmd_set_rats_tb1[2] == 0x04 && nci_cmd_set_rats_tb1[3] == 0x01 &&
+               nci_cmd_set_rats_tb1[4] == 0x58 && nci_cmd_set_rats_tb1[5] == 0x01 &&
+               nci_cmd_set_rats_tb1[6] == 0x80);
+        expect("NCI LI_A_RATS_TC1 uses param ID 0x5C, val 0x00",
+               nci_cmd_set_rats_tc1[0] == 0x20 && nci_cmd_set_rats_tc1[1] == 0x02 &&
+               nci_cmd_set_rats_tc1[2] == 0x04 && nci_cmd_set_rats_tc1[3] == 0x01 &&
+               nci_cmd_set_rats_tc1[4] == 0x5C && nci_cmd_set_rats_tc1[5] == 0x01 &&
+               nci_cmd_set_rats_tc1[6] == 0x00);
+        expect("NCI LI_A_HIST_BY uses param ID 0x59",
+               nci_cmd_set_hist_by[4] == 0x59 && nci_cmd_set_hist_by[5] == 0x03);
+        expect("NCI LA_SEL_INFO uses param ID 0x32, SAK 0x20",
+               nci_cmd_set_sel_info[4] == 0x32 && nci_cmd_set_sel_info[6] == 0x20);
+        expect("NCI RF_DISCOVER_MAP routes ISO-DEP listen to ISO-DEP intf",
+               nci_cmd_discover_map[0] == 0x21 && nci_cmd_discover_map[1] == 0x00 &&
+               nci_cmd_discover_map[4] == 0x04 && nci_cmd_discover_map[5] == 0x02 &&
+               nci_cmd_discover_map[6] == 0x02);
+        expect("NCI RF_SET_LISTEN_MODE_ROUTING has 2 entries (ISO-DEP + NFC-A -> DH)",
+               nci_cmd_set_listen_routing[0] == 0x21 && nci_cmd_set_listen_routing[1] == 0x01 &&
+               nci_cmd_set_listen_routing[2] == 0x0C && nci_cmd_set_listen_routing[4] == 0x02 &&
+               nci_cmd_set_listen_routing[5] == 0x01 && nci_cmd_set_listen_routing[9] == 0x04 &&
+               nci_cmd_set_listen_routing[10] == 0x00 && nci_cmd_set_listen_routing[14] == 0x00);
+        expect("NCI RF_DISCOVER passive NFC-A listen",
+               nci_cmd_discover_cardemu[0] == 0x21 && nci_cmd_discover_cardemu[1] == 0x03 &&
+               nci_cmd_discover_cardemu[4] == 0x80 && nci_cmd_discover_cardemu[5] == 0x01);
+        expect("NCI RF_DEACTIVATE idle command bytes",
+               nci_cmd_deactivate_idle[0] == 0x21 && nci_cmd_deactivate_idle[1] == 0x06 &&
+               nci_cmd_deactivate_idle[2] == 0x01 && nci_cmd_deactivate_idle[3] == 0x00);
+
+        expect("deactivate classify: IDLE -> RESTART",
+               nci_classify_deactivate(NCI_DEACT_TYPE_IDLE) == NCI_DEACT_ACTION_RESTART);
+        expect("deactivate classify: SLEEP -> WAIT_SLEEP",
+               nci_classify_deactivate(NCI_DEACT_TYPE_SLEEP) == NCI_DEACT_ACTION_WAIT_SLEEP);
+        expect("deactivate classify: SLEEP_AF -> WAIT_SLEEP",
+               nci_classify_deactivate(NCI_DEACT_TYPE_SLEEP_AF) == NCI_DEACT_ACTION_WAIT_SLEEP);
+        expect("deactivate classify: DISCOVERY -> NONE",
+               nci_classify_deactivate(NCI_DEACT_TYPE_DISCOVERY) == NCI_DEACT_ACTION_NONE);
+        expect("deactivate classify: unknown -> RESTART",
+               nci_classify_deactivate(0xFF) == NCI_DEACT_ACTION_RESTART);
+        expect("deactivate names non-empty",
+               strcmp(nci_deact_type_name(NCI_DEACT_TYPE_SLEEP), "sleep") == 0 &&
+               strcmp(nci_deact_reason_name(NCI_DEACT_REASON_DH), "dh") == 0 &&
+               strcmp(nci_deact_reason_name(NCI_DEACT_REASON_RF_LOSS), "rf_loss") == 0);
     }
 
     printf("\n%s (%d nfc test(s) failed)\n", g_failed ? "FAILED" : "ALL PASS", g_failed);

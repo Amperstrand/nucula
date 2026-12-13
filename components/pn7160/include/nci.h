@@ -5,6 +5,7 @@
 #include <stdbool.h>
 #include "driver/i2c_master.h"
 #include "driver/gpio.h"
+#include "nci_proto.h"
 
 // PN7160 control pins (board-dependent). The I2C bus itself is owned by
 // the application and passed into nci_init().
@@ -114,8 +115,8 @@ esp_err_t nci_core_init(nci_context_t *ctx);
 esp_err_t nci_configure_settings(nci_context_t *ctx);
 esp_err_t nci_configure_cardemu_mode(nci_context_t *ctx);
 esp_err_t nci_start_discovery_cardemu(nci_context_t *ctx);
+esp_err_t nci_stop_discovery(nci_context_t *ctx);
 
-// Run the full init + card-emulation config sequence
 esp_err_t nci_setup_cardemu(nci_context_t *ctx, i2c_master_bus_handle_t bus);
 
 // --- Steady-state API for the card-emulation event loop -------------------

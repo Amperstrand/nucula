@@ -28,6 +28,7 @@ if(NOT EXISTS ${MBEDTLS_DIR}/include/mbedtls/sha256.h)
 endif()
 
 set(MAIN_DIR ${CMAKE_CURRENT_SOURCE_DIR}/../../main)
+set(PN7160_DIR ${CMAKE_CURRENT_SOURCE_DIR}/../../components/pn7160)
 set(TINYCBOR_DIR ${CMAKE_CURRENT_SOURCE_DIR}/../../managed_components/espressif__cbor/tinycbor/src)
 
 file(GLOB TINYCBOR_SRC ${TINYCBOR_DIR}/*.c)
@@ -92,10 +93,16 @@ target_compile_definitions(nucula_host_tests PRIVATE
 )
 
 # NFC NDEF engine tests: the emulated-tag APDU engine + receiver
-# reassembly (ndef.cpp) against vectors, no hardware.
-add_executable(nucula_nfc_tests nfc_tests.cpp ${MAIN_DIR}/ndef.cpp ${MAIN_DIR}/ndef_codec.cpp)
+# reassembly (ndef.cpp) + NCI protocol tables (nci_proto.c), no hardware.
+add_executable(nucula_nfc_tests
+    nfc_tests.cpp
+    ${MAIN_DIR}/ndef.cpp
+    ${MAIN_DIR}/ndef_codec.cpp
+    ${PN7160_DIR}/nci_proto.c
+)
 target_include_directories(nucula_nfc_tests PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/shims
     ${MAIN_DIR}
+    ${PN7160_DIR}/include
 )
 target_compile_definitions(nucula_nfc_tests PRIVATE NUCULA_HOST_TEST)
