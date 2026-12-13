@@ -227,6 +227,373 @@ int main()
                ndef_parse_message(file3.data(), file3.size(), text3) && text3 == big);
     }
 
+    // ------------------------------------------------------------------
+    // URI record encoding (pure codec: with/without abbreviation, limits,
+    // non-https rejection).
+    // ------------------------------------------------------------------
+    {
+        std::vector<uint8_t> msg;
+        const char *err = nullptr;
+
+        // With prefix abbreviation: https:// (0x04)
+        const std::string url1 = "https://example.com/pay?a=1";
+        bool ok = ndef_encode_https_uri(url1.c_str(), msg, &err, true);
+        expect("URI encode https:// abbreviated ok",
+               ok && err == nullptr && msg.size() == 4 + 1 + (url1.size() - 8) &&
+               msg[0] == 0xD1 && msg[1] == 0x01 && msg[2] == (uint8_t)(1 + url1.size() - 8) &&
+               msg[3] == 0x55 && msg[4] == 0x04);
+        NdefValidation v1 = ndef_validate_message(msg.data(), msg.size());
+        expect("URI https:// abbreviated passes validator", v1.ok && v1.record_count == 1);
+        std::vector<uint8_t> f1 = {(uint8_t)(msg.size() >> 8), (uint8_t)msg.size()};
+        f1.insert(f1.end(), msg.begin(), msg.end());
+        std::string parsed1;
+        expect("URI https:// abbreviated round-trips through parser",
+               ndef_parse_message(f1.data(), f1.size(), parsed1) && parsed1 == url1);
+
+        // With prefix abbreviation: https://www. (0x02)
+        const std::string url2 = "https://www.example.com/bolt";
+        ok = ndef_encode_https_uri(url2.c_str(), msg, &err, true);
+        expect("URI encode https://www. uses code 0x02",
+               ok && msg.size() == 4 + 1 + (url2.size() - 12) &&
+               msg[0] == 0xD1 && msg[3] == 0x55 && msg[4] == 0x02);
+        std::vector<uint8_t> f2 = {(uint8_t)(msg.size() >> 8), (uint8_t)msg.size()};
+        f2.insert(f2.end(), msg.begin(), msg.end());
+        std::string parsed2;
+        expect("URI https://www. abbreviated round-trips",
+               ndef_parse_message(f2.data(), f2.size(), parsed2) && parsed2 == url2);
+
+        // Fallback from https://www./path to 0x04 so suffix is valid
+        const std::string url_www_slash = "https://www./path";
+        ok = ndef_encode_https_uri(url_www_slash.c_str(), msg, &err, true);
+        expect("URI https://www./path falls back to 0x04",
+               ok && msg[4] == 0x04);
+        std::vector<uint8_t> f_ws = {(uint8_t)(msg.size() >> 8), (uint8_t)msg.size()};
+        f_ws.insert(f_ws.end(), msg.begin(), msg.end());
+        std::string parsed_ws;
+        expect("URI https://www./path round-trips",
+               ndef_parse_message(f_ws.data(), f_ws.size(), parsed_ws) && parsed_ws == url_www_slash);
+
+        // Without prefix abbreviation: id_code 0x00
+        ok = ndef_encode_https_uri(url2.c_str(), msg, &err, false);
+        expect("URI encode without abbreviation uses code 0x00",
+               ok && msg.size() == 4 + 1 + url2.size() &&
+               msg[0] == 0xD1 && msg[3] == 0x55 && msg[4] == 0x00 &&
+               memcmp(msg.data() + 5, url2.data(), url2.size()) == 0);
+        NdefValidation v_noabbr = ndef_validate_message(msg.data(), msg.size());
+        expect("URI without abbreviation passes validator", v_noabbr.ok && v_noabbr.record_count == 1);
+        std::vector<uint8_t> f_noabbr = {(uint8_t)(msg.size() >> 8), (uint8_t)msg.size()};
+        f_noabbr.insert(f_noabbr.end(), msg.begin(), msg.end());
+        std::string parsed_noabbr;
+        expect("URI without abbreviation round-trips",
+               ndef_parse_message(f_noabbr.data(), f_noabbr.size(), parsed_noabbr) &&
+               parsed_noabbr == url2);
+
+        // Short-record max boundary (payload_len == 255 -> body_len == 254 -> SR=1)
+        std::string sr_max_url = "https://example.com/" + std::string(254 - 12, 'a');
+        ok = ndef_encode_https_uri(sr_max_url.c_str(), msg, &err, true);
+        expect("URI SR=1 max boundary (payload 255)",
+               ok && msg[0] == 0xD1 && msg[2] == 255 && msg.size() == 259);
+
+        // Long-record min boundary (payload_len == 256 -> body_len == 255 -> SR=0)
+        std::string lr_min_url = "https://example.com/" + std::string(255 - 12, 'b');
+        ok = ndef_encode_https_uri(lr_min_url.c_str(), msg, &err, true);
+        expect("URI SR=0 min boundary (payload 256)",
+               ok && msg[0] == 0xC1 && msg[2] == 0 && msg[3] == 0 &&
+               msg[4] == 0x01 && msg[5] == 0x00 && msg[6] == 0x55 && msg.size() == 263);
+        expect("URI SR=0 passes validator",
+               ndef_validate_message(msg.data(), msg.size()).ok);
+
+        // Exact max NDEF message size (4094 bytes: 7 header + 1 id + 4086 suffix)
+        std::string max_url = "https://example.com/" + std::string(4086 - 12, 'x');
+        ok = ndef_encode_https_uri(max_url.c_str(), msg, &err, true);
+        expect("URI exact 4094-byte file limit accepted",
+               ok && msg.size() == NDEF_MAX_MESSAGE_SIZE &&
+               ndef_validate_message(msg.data(), msg.size()).ok);
+
+        // Same URL without abbreviation exceeds 4094 bytes -> refused
+        std::vector<uint8_t> kept = {0xAA, 0xBB};
+        ok = ndef_encode_https_uri(max_url.c_str(), kept, &err, false);
+        expect("URI without abbreviation over 4094-byte limit refused",
+               !ok && err != nullptr && kept.size() == 2 && kept[0] == 0xAA);
+
+        // 1 byte over 4094-byte limit with abbreviation -> refused
+        std::string over_url = max_url + "z";
+        ok = ndef_encode_https_uri(over_url.c_str(), kept, &err, true);
+        expect("URI 1 byte over limit refused", !ok && err != nullptr);
+
+        // Non-https and malformed URLs refused
+        const char *bad_urls[] = {
+            nullptr,
+            "",
+            "http://example.com/pay",
+            "ftp://example.com/file",
+            "javascript:alert(1)",
+            "lnurlw://example.com/cb",
+            "example.com/no-scheme",
+            "HTTPS://example.com/upper",
+            "https://",
+            "https:///no-host",
+            "https://?no-host",
+            "https://example.com/has space",
+            "https://example.com/tab\there",
+            "https://example.com/nl\nhere",
+        };
+        bool all_bad_refused = true;
+        for (const char *u : bad_urls) {
+            const char *e = nullptr;
+            if (ndef_encode_https_uri(u, kept, &e, true) || e == nullptr)
+                all_bad_refused = false;
+            if (ndef_encode_https_uri(u, kept, &e, false) || e == nullptr)
+                all_bad_refused = false;
+        }
+        expect("non-https and malformed URLs refused (abbr and non-abbr)", all_bad_refused);
+    }
+
+    // ------------------------------------------------------------------
+    // Raw NDEF message validator (good, truncated, over-long, missing ME,
+    // multi-record, chunking, TNF rules).
+    // ------------------------------------------------------------------
+    {
+        // Good: 2-record message (URI + Android Application Record)
+        std::vector<uint8_t> two_rec = {
+            0x91, 0x01, 0x0C, 0x55, 0x04,
+            'e', 'x', 'a', 'm', 'p', 'l', 'e', '.', 'c', 'o', 'm',
+            0x54, 0x0F, 0x0B,
+            'a', 'n', 'd', 'r', 'o', 'i', 'd', '.', 'c', 'o', 'm', ':', 'p', 'k', 'g',
+            'c', 'o', 'm', '.', 'e', 'x', 'a', 'm', 'p', 'l', 'e'
+        };
+        NdefValidation v = ndef_validate_message(two_rec.data(), two_rec.size());
+        expect("validator: good 2-record URI+AAR", v.ok && v.record_count == 2);
+
+        // Good: 3-record message (MB, middle, ME)
+        std::vector<uint8_t> three_rec = {
+            0x91, 0x01, 0x02, 0x55, 0x04, 'a',
+            0x11, 0x01, 0x02, 0x55, 0x04, 'b',
+            0x51, 0x01, 0x02, 0x55, 0x04, 'c',
+        };
+        v = ndef_validate_message(three_rec.data(), three_rec.size());
+        expect("validator: good 3-record message", v.ok && v.record_count == 3);
+
+        // Good: record with IL=1 (ID field present)
+        std::vector<uint8_t> with_id = {0xD9, 0x01, 0x02, 0x02, 0x55, 'i', 'd', 0x04, 'a'};
+        v = ndef_validate_message(with_id.data(), with_id.size());
+        expect("validator: good record with ID (IL=1)", v.ok && v.record_count == 1);
+
+        // Good: empty NDEF record (TNF=0)
+        std::vector<uint8_t> empty_rec = {0xD0, 0x00, 0x00};
+        v = ndef_validate_message(empty_rec.data(), empty_rec.size());
+        expect("validator: good empty record (TNF=0)", v.ok && v.record_count == 1);
+
+        // Good: unknown record (TNF=5)
+        std::vector<uint8_t> unk_rec = {0xD5, 0x00, 0x02, 0xDE, 0xAD};
+        v = ndef_validate_message(unk_rec.data(), unk_rec.size());
+        expect("validator: good unknown record (TNF=5)", v.ok && v.record_count == 1);
+
+        // Good: valid 2-chunk record
+        std::vector<uint8_t> chunked = {
+            0xB1, 0x01, 0x02, 0x55, 0x04, 'a',
+            0x56, 0x00, 0x02, 'b', 'c',
+        };
+        v = ndef_validate_message(chunked.data(), chunked.size());
+        expect("validator: good chunked record", v.ok && v.record_count == 2);
+
+        // Good: exact max 4094-byte raw message
+        std::vector<uint8_t> exact_max = {0xC1, 0x01, 0x00, 0x00, 0x0F, 0xF7, 0x55};
+        exact_max.resize(NDEF_MAX_MESSAGE_SIZE, 'q');
+        v = ndef_validate_message(exact_max.data(), exact_max.size());
+        expect("validator: exact 4094-byte message ok", v.ok && v.record_count == 1);
+
+        // Bad: empty
+        expect("validator: empty refused",
+               !ndef_validate_message(nullptr, 0).ok &&
+               !ndef_validate_message(empty_rec.data(), 0).ok);
+
+        // Bad: over-long (4095 bytes)
+        std::vector<uint8_t> over_max = {0xC1, 0x01, 0x00, 0x00, 0x0F, 0xF8, 0x55};
+        over_max.resize(NDEF_MAX_MESSAGE_SIZE + 1, 'q');
+        v = ndef_validate_message(over_max.data(), over_max.size());
+        expect("validator: over-long (4095 bytes) refused", !v.ok && v.error != nullptr);
+
+        // Bad: missing ME on single record
+        std::vector<uint8_t> no_me = {0x91, 0x01, 0x02, 0x55, 0x04, 'a'};
+        v = ndef_validate_message(no_me.data(), no_me.size());
+        expect("validator: missing ME on single record refused", !v.ok && v.error != nullptr);
+
+        // Bad: missing ME on final record of 2-record message
+        std::vector<uint8_t> no_me_2 = {
+            0x91, 0x01, 0x02, 0x55, 0x04, 'a',
+            0x11, 0x01, 0x02, 0x55, 0x04, 'b',
+        };
+        v = ndef_validate_message(no_me_2.data(), no_me_2.size());
+        expect("validator: missing ME on final record refused", !v.ok && v.error != nullptr);
+
+        // Bad: missing MB on first record
+        std::vector<uint8_t> no_mb = {0x51, 0x01, 0x02, 0x55, 0x04, 'a'};
+        expect("validator: missing MB refused", !ndef_validate_message(no_mb.data(), no_mb.size()).ok);
+
+        // Bad: MB set on second record
+        std::vector<uint8_t> dup_mb = {
+            0x91, 0x01, 0x02, 0x55, 0x04, 'a',
+            0xD1, 0x01, 0x02, 0x55, 0x04, 'b',
+        };
+        expect("validator: duplicate MB refused", !ndef_validate_message(dup_mb.data(), dup_mb.size()).ok);
+
+        // Bad: truncated header / type / ID / payload
+        std::vector<uint8_t> trunc_1 = {0xD1};
+        std::vector<uint8_t> trunc_2 = {0xD1, 0x01};
+        std::vector<uint8_t> trunc_lr = {0xC1, 0x01, 0x00, 0x00};
+        std::vector<uint8_t> trunc_il = {0xD9, 0x01, 0x02};
+        std::vector<uint8_t> trunc_type = {0xD1, 0x04, 0x01, 'a', 'b'};
+        std::vector<uint8_t> trunc_id = {0xD9, 0x01, 0x01, 0x04, 0x55, 'i', 'd'};
+        std::vector<uint8_t> trunc_pay = {0xD1, 0x01, 0x10, 0x55, 0x04, 'a', 'b'};
+        expect("validator: truncated records refused",
+               !ndef_validate_message(trunc_1.data(), trunc_1.size()).ok &&
+               !ndef_validate_message(trunc_2.data(), trunc_2.size()).ok &&
+               !ndef_validate_message(trunc_lr.data(), trunc_lr.size()).ok &&
+               !ndef_validate_message(trunc_il.data(), trunc_il.size()).ok &&
+               !ndef_validate_message(trunc_type.data(), trunc_type.size()).ok &&
+               !ndef_validate_message(trunc_id.data(), trunc_id.size()).ok &&
+               !ndef_validate_message(trunc_pay.data(), trunc_pay.size()).ok);
+
+        // Bad: trailing bytes after ME=1
+        std::vector<uint8_t> trailing = {0xD1, 0x01, 0x02, 0x55, 0x04, 'a', 0x00};
+        expect("validator: trailing bytes after ME refused",
+               !ndef_validate_message(trailing.data(), trailing.size()).ok);
+
+        // Bad: reserved TNF=7, TNF=6 outside chunk, chunk with ME, empty with payload
+        std::vector<uint8_t> tnf7 = {0xD7, 0x01, 0x01, 0x55, 0x00};
+        std::vector<uint8_t> tnf6_alone = {0xD6, 0x00, 0x01, 0x00};
+        std::vector<uint8_t> chunk_me = {0xF1, 0x01, 0x02, 0x55, 0x04, 'a'};
+        std::vector<uint8_t> bad_empty = {0xD0, 0x00, 0x01, 0x00};
+        std::vector<uint8_t> wk_notype = {0xD1, 0x00, 0x01, 0x00};
+        expect("validator: invalid TNF/chunk/empty flags refused",
+               !ndef_validate_message(tnf7.data(), tnf7.size()).ok &&
+               !ndef_validate_message(tnf6_alone.data(), tnf6_alone.size()).ok &&
+               !ndef_validate_message(chunk_me.data(), chunk_me.size()).ok &&
+               !ndef_validate_message(bad_empty.data(), bad_empty.size()).ok &&
+               !ndef_validate_message(wk_notype.data(), wk_notype.size()).ok);
+    }
+
+    // ------------------------------------------------------------------
+    // Hex decoder for `nfc ndef <hex>`.
+    // ------------------------------------------------------------------
+    {
+        std::vector<uint8_t> out;
+        const char *err = nullptr;
+        expect("hex decode compact",
+               ndef_decode_hex("d10102550461", out, &err) &&
+               out == std::vector<uint8_t>({0xD1, 0x01, 0x02, 0x55, 0x04, 0x61}));
+        expect("hex decode with whitespace and mixed case",
+               ndef_decode_hex("  D1 01\t02\n55 04 61  ", out, &err) &&
+               out == std::vector<uint8_t>({0xD1, 0x01, 0x02, 0x55, 0x04, 0x61}));
+        std::vector<uint8_t> kept = {0x42};
+        expect("hex decode rejects empty", !ndef_decode_hex("   ", kept, &err) && kept.size() == 1);
+        expect("hex decode rejects odd digits", !ndef_decode_hex("D10", kept, &err) && kept.size() == 1);
+        expect("hex decode rejects non-hex", !ndef_decode_hex("D1 ZZ", kept, &err) && kept.size() == 1);
+        std::string huge_hex((NDEF_MAX_MESSAGE_SIZE + 1) * 2, 'a');
+        expect("hex decode rejects over-long (>4094 bytes)",
+               !ndef_decode_hex(huge_hex.c_str(), kept, &err) && err != nullptr);
+    }
+
+    // ------------------------------------------------------------------
+    // Emulated tag APDU serving of URI + raw NDEF, MLe=59 chunked reads,
+    // and keeping previous message on rejected updates.
+    // ------------------------------------------------------------------
+    {
+        ndef_test_reset();
+        const char *err = nullptr;
+        size_t ndef_bytes = 0;
+        const std::string target = "https://example.com/boltcard?p=0123456789ABCDEF&c=FEDCBA9876543210";
+        expect("ndef_set_uri succeeds", ndef_set_uri(target.c_str(), &err, &ndef_bytes) && ndef_bytes > 0);
+
+        // Rejected URI and rejected raw NDEF MUST keep previous message intact.
+        expect("rejected URI keeps previous message",
+               !ndef_set_uri("http://insecure.example/x", &err) && err != nullptr);
+        uint8_t bad_raw[] = {0x91, 0x01, 0x02, 0x55, 0x04, 'a'}; // missing ME
+        expect("rejected raw NDEF keeps previous message",
+               !ndef_set_raw_message(bad_raw, sizeof(bad_raw), &err) && err != nullptr);
+
+        // Read back through Type 4 APDUs using MLe=59 chunks.
+        expect("SELECT AID -> 9000", apdu(SEL_AID, sizeof(SEL_AID)).sw() == 0x9000);
+        expect("SELECT NDEF -> 9000", sel_file(0xE104).sw() == 0x9000);
+        Rsp nlen_rsp = read_bin(0, 2);
+        uint16_t nlen_val = nlen_rsp.data_len() == 2
+            ? ((uint16_t)nlen_rsp.data()[0] << 8) | nlen_rsp.data()[1] : 0;
+        expect("READ NLEN matches encoded URI length",
+               nlen_rsp.sw() == 0x9000 && nlen_val == ndef_bytes);
+
+        std::vector<uint8_t> read_file = {nlen_rsp.data()[0], nlen_rsp.data()[1]};
+        uint16_t off = 2;
+        bool chunks_ok = true;
+        while (off < nlen_val + 2) {
+            uint8_t le = (uint8_t)((nlen_val + 2 - off) < 59 ? (nlen_val + 2 - off) : 59);
+            Rsp c = read_bin(off, le);
+            if (c.sw() != 0x9000 || c.data_len() != le) { chunks_ok = false; break; }
+            read_file.insert(read_file.end(), c.data(), c.data() + c.data_len());
+            off += le;
+        }
+        std::string decoded_uri;
+        expect("chunked MLe=59 READ BINARY preserves and parses URI",
+               chunks_ok && ndef_parse_message(read_file.data(), read_file.size(), decoded_uri) &&
+               decoded_uri == target);
+
+        // Long URI (> 300 bytes) read in MLe=59 chunks.
+        std::string long_url = "https://www.example.com/long/" + std::string(320, 'k');
+        expect("long URI ndef_set_uri succeeds", ndef_set_uri(long_url.c_str(), &err, &ndef_bytes));
+        expect("SELECT NDEF (long URI) -> 9000", sel_file(0xE104).sw() == 0x9000);
+        Rsp ln = read_bin(0, 2);
+        uint16_t lval = ((uint16_t)ln.data()[0] << 8) | ln.data()[1];
+        std::vector<uint8_t> lfile = {ln.data()[0], ln.data()[1]};
+        uint16_t loff = 2;
+        bool lchunks_ok = true;
+        while (loff < lval + 2) {
+            uint8_t le = (uint8_t)((lval + 2 - loff) < 59 ? (lval + 2 - loff) : 59);
+            Rsp c = read_bin(loff, le);
+            if (c.sw() != 0x9000 || c.data_len() != le) { lchunks_ok = false; break; }
+            lfile.insert(lfile.end(), c.data(), c.data() + c.data_len());
+            loff += le;
+        }
+        std::string decoded_long;
+        expect("long URI MLe=59 chunked read parses back verbatim",
+               lchunks_ok && ndef_parse_message(lfile.data(), lfile.size(), decoded_long) &&
+               decoded_long == long_url);
+
+        // Raw 2-record NDEF message served verbatim after 2-byte NLEN.
+        std::vector<uint8_t> raw_two = {
+            0x91, 0x01, 0x0C, 0x55, 0x04,
+            'e', 'x', 'a', 'm', 'p', 'l', 'e', '.', 'c', 'o', 'm',
+            0x51, 0x01, 0x05, 0x54, 0x02, 'e', 'n', 'o', 'k'
+        };
+        size_t rcnt = 0;
+        expect("ndef_set_raw_message accepts 2-record message",
+               ndef_set_raw_message(raw_two.data(), raw_two.size(), &err, &rcnt) && rcnt == 2);
+        expect("SELECT NDEF (raw) -> 9000", sel_file(0xE104).sw() == 0x9000);
+        Rsp rf = read_bin(0, (uint8_t)(raw_two.size() + 2));
+        expect("READ BINARY serves exact NLEN + raw NDEF bytes",
+               rf.sw() == 0x9000 && rf.data_len() == raw_two.size() + 2 &&
+               rf.data()[0] == 0x00 && rf.data()[1] == raw_two.size() &&
+               memcmp(rf.data() + 2, raw_two.data(), raw_two.size()) == 0);
+
+        // Clear restores 6A82 on SELECT NDEF.
+        ndef_clear_message();
+        expect("SELECT NDEF after clear -> 6A82", sel_file(0xE104).sw() == 0x6A82);
+    }
+
+    // Regression: ndef_set_message (used by `nfc request`) produces exact Text "en" bytes.
+    {
+        ndef_test_reset();
+        const char *creq = "creqAtest123";
+        expect("ndef_set_message exact Text 'en' bytes", ndef_set_message(creq));
+        apdu(SEL_AID, sizeof(SEL_AID));
+        sel_file(0xE104);
+        Rsp rf = read_bin(0, 2 + 4 + 3 + (uint8_t)strlen(creq));
+        const uint8_t expected_hdr[] = {0x00, 0x13, 0xD1, 0x01, 0x0F, 0x54, 0x02, 'e', 'n'};
+        expect("nfc request Text record header+payload byte-for-byte unchanged",
+               rf.sw() == 0x9000 && rf.data_len() == sizeof(expected_hdr) + strlen(creq) &&
+               memcmp(rf.data(), expected_hdr, sizeof(expected_hdr)) == 0 &&
+               memcmp(rf.data() + sizeof(expected_hdr), creq, strlen(creq)) == 0);
+    }
+
     printf("\n%s (%d nfc test(s) failed)\n", g_failed ? "FAILED" : "ALL PASS", g_failed);
     return g_failed ? 1 : 0;
 }

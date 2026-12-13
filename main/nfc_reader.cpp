@@ -438,6 +438,18 @@ void nfc_request_stop()
 
 NfcState nfc_state() { return s_state.load(); }
 
+bool nfc_url_start(const char *, const char **err_out, size_t *)
+{
+    if (err_out) *err_out = "card emulation not supported on this board";
+    return false;
+}
+
+bool nfc_ndef_start(const uint8_t *, size_t, const char **err_out, size_t *)
+{
+    if (err_out) *err_out = "card emulation not supported on this board";
+    return false;
+}
+
 const char *nfc_status_str()
 {
     switch (s_state.load()) {
@@ -450,6 +462,12 @@ const char *nfc_status_str()
         case NfcState::error:     return "error";
     }
     return "?";
+}
+
+void nfc_get_info(NfcInfo &out)
+{
+    out = NfcInfo{};
+    out.state = s_state.load();
 }
 
 #endif // CONFIG_NUCULA_BOARD_ATOM || CONFIG_NUCULA_BOARD_M5STICK

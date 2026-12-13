@@ -71,6 +71,7 @@ add_executable(nucula_host_tests
     ${MAIN_DIR}/wallet_identity.cpp
     ${MAIN_DIR}/wallet_selftest.cpp
     ${MAIN_DIR}/ndef.cpp
+    ${MAIN_DIR}/ndef_codec.cpp
 )
 
 target_include_directories(nucula_host_tests PRIVATE
@@ -92,7 +93,7 @@ target_compile_definitions(nucula_host_tests PRIVATE
 
 # NFC NDEF engine tests: the emulated-tag APDU engine + receiver
 # reassembly (ndef.cpp) against vectors, no hardware.
-add_executable(nucula_nfc_tests nfc_tests.cpp ${MAIN_DIR}/ndef.cpp)
+add_executable(nucula_nfc_tests nfc_tests.cpp ${MAIN_DIR}/ndef.cpp ${MAIN_DIR}/ndef_codec.cpp)
 target_include_directories(nucula_nfc_tests PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/shims
     ${MAIN_DIR}

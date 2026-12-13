@@ -11,6 +11,7 @@
 #include "crypto_test.h"
 #include "selftest.hpp"
 #include "nfc.hpp"
+#include "ndef_codec.hpp"
 #include "keypad.h"
 #include "display.h"
 #include "display_st7789.h"
@@ -20,6 +21,8 @@
 #include <cstdio>
 #include <cstring>
 #include <cstdlib>
+#include <string>
+#include <vector>
 #include <esp_log.h>
 #include <esp_heap_caps.h>
 #include <esp_system.h>
@@ -40,7 +43,28 @@
 static void cmd_nfc(const char *arg)
 {
     if (!arg || strlen(arg) == 0) {
-        console_printf("nfc: %s\r\n", nfc_status_str());
+        NfcInfo info;
+        nfc_get_info(info);
+        if (info.mode == NfcMode::none) {
+            console_printf("nfc: %s\r\n", nfc_status_str());
+        } else if (info.mode == NfcMode::url) {
+            console_printf("nfc: %s (url, %u bytes, %ds/%ds left)\r\n  url: ",
+                           nfc_status_str(), (unsigned)info.ndef_bytes,
+                           info.remaining_s, info.ttl_s);
+            console_print(info.detail.c_str());
+            console_print("\r\n");
+        } else if (info.mode == NfcMode::ndef) {
+            console_printf("nfc: %s (ndef, %u bytes, %u %s, %ds/%ds left)\r\n",
+                           nfc_status_str(), (unsigned)info.ndef_bytes,
+                           (unsigned)info.record_count,
+                           info.record_count == 1 ? "record" : "records",
+                           info.remaining_s, info.ttl_s);
+        } else if (info.mode == NfcMode::request) {
+            console_printf("nfc: %s (request %s, %u bytes, %ds/%ds left)\r\n",
+                           nfc_status_str(), info.detail.c_str(),
+                           (unsigned)info.ndef_bytes,
+                           info.remaining_s, info.ttl_s);
+        }
         return;
     }
     if (strncmp(arg, "request ", 8) == 0) {
@@ -65,13 +89,58 @@ static void cmd_nfc(const char *arg)
             console_print("error: failed to start\r\n");
         return;
     }
+    if (strcmp(arg, "url") == 0 || strncmp(arg, "url ", 4) == 0) {
+        const char *p = arg + 3;
+        while (*p == ' ' || *p == '\t') p++;
+        size_t len = strlen(p);
+        while (len > 0 && (p[len - 1] == ' ' || p[len - 1] == '\t')) len--;
+        if (len == 0) {
+            console_print("usage: nfc url <https-url>\r\n");
+            return;
+        }
+        std::string url(p, len);
+        const char *err = nullptr;
+        size_t ndef_bytes = 0;
+        if (!nfc_url_start(url.c_str(), &err, &ndef_bytes)) {
+            console_printf("error: %s\r\n", err ? err : "failed to start");
+            return;
+        }
+        console_printf("presenting URL via NFC (%u bytes, 120s): ",
+                       (unsigned)ndef_bytes);
+        console_print(url.c_str());
+        console_print("\r\n");
+        return;
+    }
+    if (strcmp(arg, "ndef") == 0 || strncmp(arg, "ndef ", 5) == 0) {
+        const char *p = arg + 4;
+        while (*p == ' ' || *p == '\t') p++;
+        if (*p == '\0') {
+            console_print("usage: nfc ndef <hex>\r\n");
+            return;
+        }
+        std::vector<uint8_t> raw;
+        const char *err = nullptr;
+        if (!ndef_decode_hex(p, raw, &err)) {
+            console_printf("error: %s\r\n", err ? err : "invalid hex");
+            return;
+        }
+        size_t records = 0;
+        if (!nfc_ndef_start(raw.data(), raw.size(), &err, &records)) {
+            console_printf("error: %s\r\n", err ? err : "invalid NDEF message");
+            return;
+        }
+        console_printf("presenting NDEF via NFC (%u bytes, %u %s, 120s)\r\n",
+                       (unsigned)raw.size(), (unsigned)records,
+                       records == 1 ? "record" : "records");
+        return;
+    }
     if (strcmp(arg, "stop") == 0) {
         nfc_request_stop();
         console_print("nfc stopped\r\n");
         ui_refresh();
         return;
     }
-    console_print("usage: nfc [request <amount> [u=<unit>]|stop]\r\n");
+    console_print("usage: nfc [request <amount> [u=<unit>]|url <https-url>|ndef <hex>|stop]\r\n");
 }
 
 static void cmd_reboot(const char *arg)
@@ -508,7 +577,7 @@ static void cmd_button(const char *arg)
 
 void commands_system_register(void)
 {
-    console_register_cmd("nfc",     cmd_nfc,      "nfc [request <amount>|stop]");
+    console_register_cmd("nfc",     cmd_nfc,      "nfc [request <amt>|url <https-url>|ndef <hex>|stop]");
     console_register_cmd("keypad",  cmd_keypad,   "keypad scan — probe PCF8574 wiring");
     console_register_cmd("i2cscan", cmd_i2cscan,  "i2cscan [sda scl] — find I2C devices");
     console_register_cmd("i2crecover", cmd_i2crecover, "i2crecover <clocks> — clear stuck bus");

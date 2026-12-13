@@ -5,11 +5,11 @@
 #include <functional>
 #include <string>
 
+#include "ndef_codec.hpp"
+
 // NFC Forum Type 4 NDEF tag emulation layer.
 // Handles APDU dispatch (SELECT / READ BINARY / UPDATE BINARY),
-// NDEF Text record encoding/decoding, and cashu token extraction.
-
-static const size_t NDEF_MAX_DATA_SIZE = 4096;
+// NDEF Text/URI record encoding/decoding, and cashu token extraction.
 
 // Callback invoked when a complete NDEF message has been written by the reader.
 // `data` points to the raw NDEF file bytes (NLEN + records), `len` is total length.
@@ -22,6 +22,16 @@ void ndef_init();
 // Builds the full Type 4 NDEF file (NLEN + Text record) internally.
 // Returns false if the message is too large.
 bool ndef_set_message(const char *text);
+
+bool ndef_set_uri(const char *url,
+                  const char **err_out = nullptr,
+                  size_t *ndef_bytes_out = nullptr);
+
+bool ndef_set_raw_message(const uint8_t *msg, size_t msg_len,
+                          const char **err_out = nullptr,
+                          size_t *record_count_out = nullptr);
+
+size_t ndef_message_len();
 
 // Clear the current NDEF message, preventing reads.
 void ndef_clear_message();

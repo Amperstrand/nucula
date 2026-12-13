@@ -178,6 +178,49 @@ bool ndef_set_message(const char *text)
     return true;
 }
 
+bool ndef_set_raw_message(const uint8_t *msg, size_t msg_len,
+                          const char **err_out,
+                          size_t *record_count_out)
+{
+    NdefValidation v = ndef_validate_message(msg, msg_len);
+    if (!v.ok) {
+        if (err_out) *err_out = v.error;
+        ESP_LOGW(TAG, "NDEF raw message rejected: %s", v.error);
+        return false;
+    }
+
+    s_ndef_file[0] = (uint8_t)((msg_len >> 8) & 0xFF);
+    s_ndef_file[1] = (uint8_t)(msg_len & 0xFF);
+    memcpy(s_ndef_file + 2, msg, msg_len);
+    s_ndef_file_len = 2 + msg_len;
+
+    if (err_out) *err_out = nullptr;
+    if (record_count_out) *record_count_out = v.record_count;
+    ESP_LOGI(TAG, "NDEF raw message set: %d bytes (%d record(s))",
+             (int)msg_len, (int)v.record_count);
+    return true;
+}
+
+bool ndef_set_uri(const char *url,
+                  const char **err_out,
+                  size_t *ndef_bytes_out)
+{
+    std::vector<uint8_t> msg;
+    if (!ndef_encode_https_uri(url, msg, err_out, true)) {
+        ESP_LOGW(TAG, "NDEF URI rejected: %s", (err_out && *err_out) ? *err_out : "invalid");
+        return false;
+    }
+    if (!ndef_set_raw_message(msg.data(), msg.size(), err_out, nullptr))
+        return false;
+    if (ndef_bytes_out) *ndef_bytes_out = msg.size();
+    return true;
+}
+
+size_t ndef_message_len()
+{
+    return s_ndef_file_len >= 2 ? (s_ndef_file_len - 2) : 0;
+}
+
 void ndef_clear_message()
 {
     s_ndef_file_len = 0;
