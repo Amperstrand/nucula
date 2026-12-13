@@ -27,6 +27,17 @@ typedef enum {
     NCI_DEACT_ACTION_RESTART,
 } nci_deact_action_t;
 
+#define NCI_TRACE_WINDOW_MS      1000u
+#define NCI_TRACE_MAX_PER_WINDOW 32u
+#define NCI_TRACE_MAX_BYTES      64u
+
+typedef struct {
+    uint64_t window_start_ms;
+    uint32_t count;
+    uint32_t suppressed;
+    bool     initialized;
+} nci_trace_limiter_t;
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -43,6 +54,11 @@ extern const uint8_t nci_cmd_deactivate_idle[4];
 nci_deact_action_t nci_classify_deactivate(uint8_t dtype);
 const char *nci_deact_type_name(uint8_t dtype);
 const char *nci_deact_reason_name(uint8_t reason);
+
+bool nci_trace_allow(nci_trace_limiter_t *lim, uint64_t now_ms,
+                     uint32_t *suppressed_out);
+size_t nci_format_hex(const uint8_t *data, size_t len, size_t max_bytes,
+                      char *out, size_t out_size);
 
 #ifdef __cplusplus
 }

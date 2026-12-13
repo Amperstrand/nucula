@@ -1,5 +1,8 @@
 #include "ndef.hpp"
 #include <cstring>
+#ifndef NUCULA_HOST_TEST
+#define LOG_LOCAL_LEVEL ESP_LOG_DEBUG
+#endif
 #include <esp_log.h>
 #include <esp_timer.h>
 

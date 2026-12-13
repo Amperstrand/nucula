@@ -1,6 +1,8 @@
+#define LOG_LOCAL_LEVEL ESP_LOG_DEBUG
 #include "nci.h"
 #include "esp_log.h"
 #include "esp_check.h"
+#include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include <string.h>
@@ -9,6 +11,7 @@
 
 // Single waiter (the nfc task) parked in nci_wait_for_irq.
 static TaskHandle_t s_irq_waiter;
+static nci_trace_limiter_t s_trace_lim;
 
 // The PN7160 holds IRQ HIGH while data is pending (level-driven), so the
 // ISR must quench the interrupt itself; nci_wait_for_irq re-enables it.
@@ -24,10 +27,16 @@ static void IRAM_ATTR nci_irq_isr(void *arg)
 
 static void log_hex(const char *prefix, const uint8_t *data, uint32_t len)
 {
-    char buf[NCI_MAX_FRAME_SIZE * 3 + 1];
-    uint32_t pos = 0;
-    for (uint32_t i = 0; i < len && pos < sizeof(buf) - 4; i++)
-        pos += snprintf(&buf[pos], sizeof(buf) - pos, "%02X ", data[i]);
+    if (esp_log_level_get(TAG) < ESP_LOG_DEBUG)
+        return;
+    uint32_t suppressed = 0;
+    uint64_t now_ms = (uint64_t)(esp_timer_get_time() / 1000);
+    if (!nci_trace_allow(&s_trace_lim, now_ms, &suppressed))
+        return;
+    if (suppressed > 0)
+        ESP_LOGD(TAG, "trace: %lu frame(s) suppressed", (unsigned long)suppressed);
+    char buf[NCI_TRACE_MAX_BYTES * 3 + 8];
+    nci_format_hex(data, len, NCI_TRACE_MAX_BYTES, buf, sizeof(buf));
     ESP_LOGD(TAG, "%s [%lu]: %s", prefix, (unsigned long)len, buf);
 }
 

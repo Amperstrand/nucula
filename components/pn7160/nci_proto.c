@@ -1,4 +1,5 @@
 #include "nci_proto.h"
+#include <stdio.h>
 
 const uint8_t nci_cmd_set_rats_tb1[7] = {
     0x20, 0x02, 0x04, 0x01, NCI_CFG_LI_A_RATS_TB1, 0x01, 0x80
@@ -69,4 +70,75 @@ const char *nci_deact_reason_name(uint8_t reason)
         case NCI_DEACT_REASON_DH_FAILED: return "dh_fail";
         default:                         return "unknown";
     }
+}
+
+bool nci_trace_allow(nci_trace_limiter_t *lim, uint64_t now_ms,
+                     uint32_t *suppressed_out)
+{
+    if (suppressed_out)
+        *suppressed_out = 0;
+    if (!lim)
+        return false;
+
+    if (!lim->initialized) {
+        lim->initialized = true;
+        lim->window_start_ms = now_ms;
+        lim->count = 1;
+        lim->suppressed = 0;
+        return true;
+    }
+
+    if (now_ms < lim->window_start_ms ||
+        (now_ms - lim->window_start_ms) >= NCI_TRACE_WINDOW_MS) {
+        if (suppressed_out)
+            *suppressed_out = lim->suppressed;
+        lim->window_start_ms = now_ms;
+        lim->count = 1;
+        lim->suppressed = 0;
+        return true;
+    }
+
+    if (lim->count < NCI_TRACE_MAX_PER_WINDOW) {
+        lim->count++;
+        return true;
+    }
+
+    lim->suppressed++;
+    return false;
+}
+
+size_t nci_format_hex(const uint8_t *data, size_t len, size_t max_bytes,
+                      char *out, size_t out_size)
+{
+    if (!out || out_size == 0)
+        return 0;
+    out[0] = '\0';
+    if (!data || len == 0 || max_bytes == 0)
+        return 0;
+
+    static const char hex[] = "0123456789ABCDEF";
+    size_t limit = len < max_bytes ? len : max_bytes;
+    bool truncated = len > max_bytes;
+    size_t pos = 0;
+
+    for (size_t i = 0; i < limit; i++) {
+        size_t need = (i > 0 ? 3 : 2);
+        size_t reserve = (truncated || (i + 1 < limit)) ? 4 : 1;
+        if (pos + need + reserve > out_size) {
+            truncated = true;
+            break;
+        }
+        if (i > 0)
+            out[pos++] = ' ';
+        out[pos++] = hex[data[i] >> 4];
+        out[pos++] = hex[data[i] & 0x0F];
+    }
+
+    if (truncated && pos + 4 <= out_size) {
+        out[pos++] = '.';
+        out[pos++] = '.';
+        out[pos++] = '.';
+    }
+    out[pos] = '\0';
+    return pos;
 }
