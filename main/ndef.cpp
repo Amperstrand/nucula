@@ -1,8 +1,5 @@
 #include "ndef.hpp"
 #include <cstring>
-#ifndef NUCULA_HOST_TEST
-#define LOG_LOCAL_LEVEL ESP_LOG_DEBUG
-#endif
 #include <esp_log.h>
 #include <esp_timer.h>
 
@@ -20,7 +17,7 @@ static const uint8_t SW_NOT_FOUND[] = {0x6A, 0x82};
 
 static const uint8_t NDEF_AID_SELECT[] = {
     0x00, 0xA4, 0x04, 0x00, 0x07,
-    0xD2, 0x76, 0x00, 0x00, 0x85, 0x01, 0x01
+    0xD2, 0x76, 0x00, 0x00, 0x85, 0x01, 0x01, 0x00
 };
 
 static const uint8_t SELECT_FILE_HDR[] = {0x00, 0xA4, 0x00, 0x0C};
@@ -241,12 +238,10 @@ bool ndef_handle_apdu(const uint8_t *apdu, size_t apdu_len,
     }
 
     // SELECT AID
-    if ((apdu_len == sizeof(NDEF_AID_SELECT) ||
-         (apdu_len == sizeof(NDEF_AID_SELECT) + 1 && apdu[sizeof(NDEF_AID_SELECT)] == 0x00)) &&
-        memcmp(apdu, NDEF_AID_SELECT, sizeof(NDEF_AID_SELECT)) == 0) {
+    if (apdu_len >= sizeof(NDEF_AID_SELECT) &&
+        mem_starts_with(apdu, apdu_len, NDEF_AID_SELECT, sizeof(NDEF_AID_SELECT))) {
         ESP_LOGI(TAG, "SELECT AID");
         s_app_selected = true;
-        s_selected = SEL_NONE;
         append_sw(response, response_len, SW_OK);
         return true;
     }

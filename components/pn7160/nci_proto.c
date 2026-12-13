@@ -21,10 +21,11 @@ const uint8_t nci_cmd_set_sel_info[7] = {
     0x20, 0x02, 0x04, 0x01, NCI_CFG_LA_SEL_INFO, 0x01, 0x20
 };
 
-const uint8_t nci_cmd_set_listen_routing[15] = {
-    0x21, 0x01, 0x0C, 0x00, 0x02,
-    0x01, 0x03, 0x00, 0x01, 0x04,
-    0x00, 0x03, 0x00, 0x01, 0x00
+// Unchanged from the original firmware: one protocol-based entry,
+// ISO-DEP (0x04) -> NFCEE 0 (the host), battery-on power state.
+const uint8_t nci_cmd_set_listen_routing[10] = {
+    0x21, 0x01, 0x07, 0x00, 0x01,
+    0x01, 0x03, 0x00, 0x01, 0x04
 };
 
 const uint8_t nci_cmd_discover_cardemu[6] = {
@@ -47,6 +48,13 @@ nci_deact_action_t nci_classify_deactivate(uint8_t dtype)
         default:
             return NCI_DEACT_ACTION_RESTART;
     }
+}
+
+bool nci_sleep_recovery_due(uint64_t now_us, uint64_t sleep_since_us,
+                            uint64_t limit_us)
+{
+    return sleep_since_us != 0 && now_us >= sleep_since_us &&
+           (now_us - sleep_since_us) >= limit_us;
 }
 
 const char *nci_deact_type_name(uint8_t dtype)
