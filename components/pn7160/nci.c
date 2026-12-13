@@ -245,11 +245,25 @@ esp_err_t nci_core_init(nci_context_t *ctx)
     }
 
     ESP_LOGI(TAG, "CORE_INIT ok");
+    return ESP_OK;
+}
 
-    // TC1 probe: PN7160 needs TC1=0x00 for plain ISO-DEP (no DID, no NAD)
-    const uint8_t set_tc1[] = {0x20, 0x02, 0x04, 0x01, 0x52, 0x01, 0x00};
-    nci_transceive(ctx, set_tc1, sizeof(set_tc1), 500);
-
+static esp_err_t nci_set_config_cmd(nci_context_t *ctx, const char *name,
+                                    const uint8_t *cmd, size_t len,
+                                    bool warn_only)
+{
+    esp_err_t ret = nci_transceive(ctx, cmd, len, 500);
+    if (ret != ESP_OK) return ret;
+    if (ctx->rx_len < 4 || ctx->rx_buf[0] != (NCI_MT_RSP | NCI_GID_CORE) ||
+        ctx->rx_buf[1] != NCI_OID_CORE_SET_CONFIG || ctx->rx_buf[3] != 0x00) {
+        uint8_t st = ctx->rx_len > 3 ? ctx->rx_buf[3] : 0xFF;
+        if (warn_only) {
+            ESP_LOGW(TAG, "SET_CONFIG %s rejected (status=0x%02X)", name, st);
+            return ESP_OK;
+        }
+        ESP_LOGE(TAG, "SET_CONFIG %s failed (status=0x%02X)", name, st);
+        return ESP_ERR_INVALID_RESPONSE;
+    }
     return ESP_OK;
 }
 
@@ -258,33 +272,32 @@ esp_err_t nci_configure_settings(nci_context_t *ctx)
     ESP_LOGI(TAG, "configure settings");
     esp_err_t ret;
 
-    // TOTAL_DURATION
     const uint8_t total_dur[] = {0x20, 0x02, 0x05, 0x01, 0x00, 0x02, 0xFE, 0x01};
-    ret = nci_transceive(ctx, total_dur, sizeof(total_dur), 500);
+    ret = nci_set_config_cmd(ctx, "TOTAL_DURATION", total_dur, sizeof(total_dur), true);
     if (ret != ESP_OK) return ret;
 
-    // NXP standby enable
     const uint8_t standby[] = {0x2F, 0x00, 0x01, 0x01};
     ret = nci_transceive(ctx, standby, sizeof(standby), 500);
     if (ret != ESP_OK) return ret;
 
-    // TAG_DETECTOR_CFG
     const uint8_t tag_det[] = {0x20, 0x02, 0x05, 0x01, 0xA0, 0x40, 0x01, 0x00};
-    ret = nci_transceive(ctx, tag_det, sizeof(tag_det), 500);
+    ret = nci_set_config_cmd(ctx, "TAG_DETECTOR_CFG", tag_det, sizeof(tag_det), true);
     if (ret != ESP_OK) return ret;
 
-    // NFC Forum Profile (helps iOS)
     const uint8_t nfc_profile[] = {0x20, 0x02, 0x05, 0x01, 0xA0, 0x44, 0x01, 0x01};
-    nci_transceive(ctx, nfc_profile, sizeof(nfc_profile), 500);
-
-    // LI_A_RATS_TB1: FWI=7 (77 ms), SFGI=0
-    const uint8_t tb1[] = {0x20, 0x02, 0x04, 0x01, 0x50, 0x01, 0x70};
-    ret = nci_transceive(ctx, tb1, sizeof(tb1), 500);
+    ret = nci_set_config_cmd(ctx, "NFC_PROFILE", nfc_profile, sizeof(nfc_profile), true);
     if (ret != ESP_OK) return ret;
 
-    // LA_HIST_BY: historical bytes for T4T ATS
-    const uint8_t hist[] = {0x20, 0x02, 0x06, 0x01, 0x59, 0x03, 0x80, 0x77, 0x80};
-    ret = nci_transceive(ctx, hist, sizeof(hist), 500);
+    ret = nci_set_config_cmd(ctx, "LI_A_RATS_TB1", nci_cmd_set_rats_tb1,
+                             sizeof(nci_cmd_set_rats_tb1), true);
+    if (ret != ESP_OK) return ret;
+
+    ret = nci_set_config_cmd(ctx, "LI_A_RATS_TC1", nci_cmd_set_rats_tc1,
+                             sizeof(nci_cmd_set_rats_tc1), true);
+    if (ret != ESP_OK) return ret;
+
+    ret = nci_set_config_cmd(ctx, "LI_A_HIST_BY", nci_cmd_set_hist_by,
+                             sizeof(nci_cmd_set_hist_by), true);
     if (ret != ESP_OK) return ret;
 
     ESP_LOGI(TAG, "settings ok");
@@ -296,36 +309,25 @@ esp_err_t nci_configure_cardemu_mode(nci_context_t *ctx)
     ESP_LOGI(TAG, "configure card-emulation mode");
     esp_err_t ret;
 
-    // RF_DISCOVER_MAP: ISO-DEP → LISTEN, ISO-DEP interface
-    const uint8_t disc_map[] = {0x21, 0x00, 0x04, 0x01, 0x04, 0x02, 0x02};
-    ret = nci_transceive(ctx, disc_map, sizeof(disc_map), 500);
+    ret = nci_transceive(ctx, nci_cmd_discover_map, sizeof(nci_cmd_discover_map), 500);
     if (ret != ESP_OK) return ret;
-    if (ctx->rx_buf[0] != (NCI_MT_RSP | NCI_GID_RF) ||
+    if (ctx->rx_len < 4 || ctx->rx_buf[0] != (NCI_MT_RSP | NCI_GID_RF) ||
         ctx->rx_buf[1] != NCI_OID_RF_DISCOVER_MAP || ctx->rx_buf[3] != 0x00) {
         ESP_LOGE(TAG, "RF_DISCOVER_MAP failed");
         return ESP_ERR_INVALID_RESPONSE;
     }
 
-    // LA_SEL_INFO (SAK) = 0x20: ISO-DEP capable T4T
-    const uint8_t sel_rsp[] = {0x20, 0x02, 0x04, 0x01, 0x32, 0x01, 0x20};
-    ret = nci_transceive(ctx, sel_rsp, sizeof(sel_rsp), 500);
+    ret = nci_set_config_cmd(ctx, "LA_SEL_INFO", nci_cmd_set_sel_info,
+                             sizeof(nci_cmd_set_sel_info), false);
     if (ret != ESP_OK) return ret;
-    if (ctx->rx_buf[0] != (NCI_MT_RSP | NCI_GID_CORE) ||
-        ctx->rx_buf[1] != NCI_OID_CORE_SET_CONFIG || ctx->rx_buf[3] != 0x00) {
-        ESP_LOGE(TAG, "SET LA_SEL_INFO failed");
-        return ESP_ERR_INVALID_RESPONSE;
-    }
 
-    // RF_SET_LISTEN_MODE_ROUTING: ISO-DEP → DH (device host)
-    const uint8_t routing[] = {
-        0x21, 0x01, 0x07, 0x00, 0x01,
-        0x01, 0x03, 0x00, 0x01, 0x04
-    };
-    ret = nci_transceive(ctx, routing, sizeof(routing), 500);
+    ret = nci_transceive(ctx, nci_cmd_set_listen_routing,
+                         sizeof(nci_cmd_set_listen_routing), 500);
     if (ret != ESP_OK) return ret;
-    if (ctx->rx_buf[0] != (NCI_MT_RSP | NCI_GID_RF) ||
+    if (ctx->rx_len < 4 || ctx->rx_buf[0] != (NCI_MT_RSP | NCI_GID_RF) ||
         ctx->rx_buf[1] != NCI_OID_RF_SET_ROUTING || ctx->rx_buf[3] != 0x00) {
-        ESP_LOGE(TAG, "RF_SET_ROUTING failed");
+        ESP_LOGE(TAG, "RF_SET_ROUTING failed (status=0x%02X)",
+                 ctx->rx_len > 3 ? ctx->rx_buf[3] : 0xFF);
         return ESP_ERR_INVALID_RESPONSE;
     }
 
@@ -333,22 +335,84 @@ esp_err_t nci_configure_cardemu_mode(nci_context_t *ctx)
     return ESP_OK;
 }
 
+static void nci_drain_pending(nci_context_t *ctx, int max_frames, uint32_t wait_ms)
+{
+    for (int i = 0; i < max_frames; i++) {
+        if (!nci_wait_for_irq(wait_ms))
+            break;
+        if (nci_read(ctx, ctx->rx_buf, &ctx->rx_len) != ESP_OK)
+            break;
+    }
+}
+
+esp_err_t nci_stop_discovery(nci_context_t *ctx)
+{
+    esp_err_t ret = nci_write(ctx, nci_cmd_deactivate_idle,
+                              sizeof(nci_cmd_deactivate_idle));
+    if (ret != ESP_OK)
+        return ret;
+    for (int i = 0; i < 10; i++) {
+        if (!nci_wait_for_irq(200))
+            break;
+        if (nci_read(ctx, ctx->rx_buf, &ctx->rx_len) != ESP_OK)
+            break;
+        if (ctx->rx_len >= 4 &&
+            ctx->rx_buf[0] == (NCI_MT_RSP | NCI_GID_RF) &&
+            ctx->rx_buf[1] == NCI_OID_RF_DEACTIVATE)
+            break;
+    }
+    nci_drain_pending(ctx, 3, 20);
+    return ESP_OK;
+}
+
+static esp_err_t nci_send_discover(nci_context_t *ctx, uint8_t *status_out)
+{
+    *status_out = 0xFF;
+    esp_err_t ret = nci_write(ctx, nci_cmd_discover_cardemu,
+                              sizeof(nci_cmd_discover_cardemu));
+    if (ret != ESP_OK)
+        return ret;
+    for (int i = 0; i < 5; i++) {
+        if (!nci_wait_for_irq(500))
+            return ESP_ERR_TIMEOUT;
+        ret = nci_read(ctx, ctx->rx_buf, &ctx->rx_len);
+        if (ret != ESP_OK)
+            return ret;
+        if (ctx->rx_len >= 4 &&
+            ctx->rx_buf[0] == (NCI_MT_RSP | NCI_GID_RF) &&
+            ctx->rx_buf[1] == NCI_OID_RF_DISCOVER) {
+            *status_out = ctx->rx_buf[3];
+            return ESP_OK;
+        }
+    }
+    return ESP_ERR_INVALID_RESPONSE;
+}
+
 esp_err_t nci_start_discovery_cardemu(nci_context_t *ctx)
 {
     ESP_LOGI(TAG, "start discovery");
 
-    // RF_DISCOVER: NFC-A passive listen
-    const uint8_t discover[] = {0x21, 0x03, 0x03, 0x01, 0x80, 0x01};
-    memcpy(ctx->discovery_cmd, discover, sizeof(discover));
-    ctx->discovery_cmd_len = sizeof(discover);
+    memcpy(ctx->discovery_cmd, nci_cmd_discover_cardemu,
+           sizeof(nci_cmd_discover_cardemu));
+    ctx->discovery_cmd_len = sizeof(nci_cmd_discover_cardemu);
 
-    esp_err_t ret = nci_transceive(ctx, discover, sizeof(discover), 500);
-    if (ret != ESP_OK) return ret;
+    nci_drain_pending(ctx, 5, 10);
 
-    if (ctx->rx_buf[0] != (NCI_MT_RSP | NCI_GID_RF) ||
-        ctx->rx_buf[1] != NCI_OID_RF_DISCOVER || ctx->rx_buf[3] != 0x00) {
-        ESP_LOGE(TAG, "RF_DISCOVER failed (status=0x%02X)",
-                 ctx->rx_len > 3 ? ctx->rx_buf[3] : 0xFF);
+    uint8_t status = 0xFF;
+    esp_err_t ret = nci_send_discover(ctx, &status);
+    if (ret != ESP_OK)
+        return ret;
+
+    if (status == 0x03) {
+        ESP_LOGW(TAG, "RF_DISCOVER semantic error, deactivating to idle and retrying");
+        nci_stop_discovery(ctx);
+        ret = nci_send_discover(ctx, &status);
+        if (ret != ESP_OK)
+            return ret;
+    }
+
+    if (status != 0x00) {
+        ESP_LOGE(TAG, "RF_DISCOVER failed (status=0x%02X)", status);
         return ESP_ERR_INVALID_RESPONSE;
     }
 
@@ -359,12 +423,11 @@ esp_err_t nci_start_discovery_cardemu(nci_context_t *ctx)
 esp_err_t nci_setup_cardemu(nci_context_t *ctx, i2c_master_bus_handle_t bus)
 {
     esp_err_t ret;
-    if ((ret = nci_init(ctx, bus))             != ESP_OK) return ret;
-    if ((ret = nci_core_reset(ctx))            != ESP_OK) return ret;
-    if ((ret = nci_core_init(ctx))             != ESP_OK) return ret;
-    if ((ret = nci_configure_settings(ctx))    != ESP_OK) return ret;
+    if ((ret = nci_init(ctx, bus))              != ESP_OK) return ret;
+    if ((ret = nci_core_reset(ctx))             != ESP_OK) return ret;
+    if ((ret = nci_core_init(ctx))              != ESP_OK) return ret;
+    if ((ret = nci_configure_settings(ctx))     != ESP_OK) return ret;
     if ((ret = nci_configure_cardemu_mode(ctx)) != ESP_OK) return ret;
-    if ((ret = nci_start_discovery_cardemu(ctx)) != ESP_OK) return ret;
     return ESP_OK;
 }
 
@@ -405,27 +468,8 @@ esp_err_t nci_send_data(nci_context_t *ctx, const uint8_t *payload, size_t len)
 
 esp_err_t nci_restart_discovery(nci_context_t *ctx)
 {
-    // RF_DEACTIVATE to idle...
-    const uint8_t stop[] = {NCI_MT_CMD | NCI_GID_RF, NCI_OID_RF_DEACTIVATE,
-                            0x01, 0x00};
-    esp_err_t ret = nci_write(ctx, stop, sizeof(stop));
+    esp_err_t ret = nci_stop_discovery(ctx);
     if (ret != ESP_OK)
         return ret;
-    // ...drain until its RSP shows up (NTFs may interleave)...
-    for (int i = 0; i < 10; i++) {
-        if (!nci_wait_for_irq(200))
-            break;
-        if (nci_read(ctx, ctx->rx_buf, &ctx->rx_len) != ESP_OK)
-            break;
-        if (ctx->rx_buf[0] == (NCI_MT_RSP | NCI_GID_RF) &&
-            ctx->rx_buf[1] == NCI_OID_RF_DEACTIVATE)
-            break;
-    }
-    // ...then replay the stored discovery command.
-    ret = nci_write(ctx, ctx->discovery_cmd, ctx->discovery_cmd_len);
-    if (ret != ESP_OK)
-        return ret;
-    if (nci_wait_for_irq(200))
-        nci_read(ctx, ctx->rx_buf, &ctx->rx_len);
-    return ESP_OK;
+    return nci_start_discovery_cardemu(ctx);
 }

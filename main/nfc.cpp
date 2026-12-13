@@ -194,6 +194,22 @@ static void nfc_task(void *arg)
         start = params->start_us;
     }
 
+    if (nci_start_discovery_cardemu(&s_nci) != ESP_OK) {
+        ESP_LOGE(TAG, "failed to start NFC discovery");
+        s_state.store(NfcState::error);
+        ui_show_nfc_status("nfc error", "discover failed");
+        if (is_request)
+            wifi_set_low_latency(false);
+        ndef_set_receive_callback(nullptr);
+        ndef_clear_message();
+        clear_session_info();
+        delete params;
+        s_task_handle = nullptr;
+        xSemaphoreGive(s_task_done);
+        vTaskDelete(nullptr);
+        return;
+    }
+
     s_state.store(NfcState::waiting);
     ui_show_nfc_status(ui_line1, ui_line2);
 
@@ -217,6 +233,7 @@ static void nfc_task(void *arg)
 
         const uint8_t *frame = nci_frame(&s_nci);
         uint32_t frame_len = nci_frame_len(&s_nci);
+        if (frame_len < 3) continue;
         uint8_t mt  = frame[0];
         uint8_t oid = frame[1];
 
@@ -227,18 +244,38 @@ static void nfc_task(void *arg)
         // Reader detected
         if (mt == (NCI_MT_NTF | NCI_GID_RF) &&
             oid == NCI_RF_INTF_ACTIVATED_NTF) {
-            ESP_LOGI(TAG, "reader detected");
+            uint8_t proto = frame_len > 5 ? frame[5] : 0xFF;
+            uint8_t mode  = frame_len > 6 ? frame[6] : 0xFF;
+            ESP_LOGI(TAG, "reader detected (proto=0x%02X mode=0x%02X)", proto, mode);
             s_state.store(NfcState::active);
             ndef_reset_receive();
             continue;
         }
 
-        // Reader removed
+        // Reader deactivated
         if (mt == (NCI_MT_NTF | NCI_GID_RF) && oid == NCI_RF_DEACTIVATE_NTF) {
-            uint8_t dtype = frame_len > 3 ? frame[3] : 0xFF;
-            ESP_LOGI(TAG, "reader removed (type=%d)", dtype);
-            if (dtype != 3 && nci_restart_discovery(&s_nci) != ESP_OK)
-                ESP_LOGW(TAG, "restart discovery failed");
+            uint8_t dtype  = frame_len > 3 ? frame[3] : 0xFF;
+            uint8_t reason = frame_len > 4 ? frame[4] : 0xFF;
+            nci_deact_action_t act = nci_classify_deactivate(dtype);
+            if (act == NCI_DEACT_ACTION_WAIT_SLEEP) {
+                ESP_LOGI(TAG, "reader sleep (type=%u/%s reason=%u/%s)",
+                         dtype, nci_deact_type_name(dtype),
+                         reason, nci_deact_reason_name(reason));
+                if (!is_request || !s_rx.received) {
+                    s_state.store(NfcState::waiting);
+                }
+                continue;
+            }
+            ESP_LOGI(TAG, "reader removed (type=%u/%s reason=%u/%s)",
+                     dtype, nci_deact_type_name(dtype),
+                     reason, nci_deact_reason_name(reason));
+            if (act == NCI_DEACT_ACTION_RESTART) {
+                esp_err_t derr = (dtype == NCI_DEACT_TYPE_IDLE)
+                    ? nci_start_discovery_cardemu(&s_nci)
+                    : nci_restart_discovery(&s_nci);
+                if (derr != ESP_OK)
+                    ESP_LOGW(TAG, "restart discovery failed");
+            }
             ndef_reset_receive();
             if (!is_request || !s_rx.received) {
                 s_state.store(NfcState::waiting);
@@ -250,6 +287,8 @@ static void nfc_task(void *arg)
         // DATA packet (conn 0) — APDU from reader
         if (mt == NCI_MT_DATA && oid == 0x00) {
             uint8_t apdu_len = frame[2];
+            if ((uint32_t)apdu_len > frame_len - 3)
+                apdu_len = (uint8_t)(frame_len - 3);
             static uint8_t rsp_buf[NCI_MAX_FRAME_SIZE];
             size_t rsp_len = 0;
 
@@ -299,6 +338,8 @@ static void nfc_task(void *arg)
         ESP_LOGD(TAG, "unhandled NCI: %02X %02X", mt, oid);
     }
 
+    if (nci_stop_discovery(&s_nci) != ESP_OK)
+        ESP_LOGW(TAG, "stop discovery failed");
     if (is_request)
         wifi_set_low_latency(false);
     ndef_set_receive_callback(nullptr);
