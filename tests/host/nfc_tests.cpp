@@ -665,6 +665,40 @@ int main()
                strcmp(nci_deact_type_name(NCI_DEACT_TYPE_SLEEP), "sleep") == 0 &&
                strcmp(nci_deact_reason_name(NCI_DEACT_REASON_DH), "dh") == 0 &&
                strcmp(nci_deact_reason_name(NCI_DEACT_REASON_RF_LOSS), "rf_loss") == 0);
+
+        nci_trace_limiter_t lim = {};
+        uint32_t sup = 99;
+        bool burst_ok = true;
+        for (uint32_t i = 0; i < NCI_TRACE_MAX_PER_WINDOW; i++) {
+            if (!nci_trace_allow(&lim, 1000 + i, &sup) || sup != 0)
+                burst_ok = false;
+        }
+        expect("trace limiter allows up to NCI_TRACE_MAX_PER_WINDOW in 1s", burst_ok);
+
+        bool capped_ok = true;
+        for (uint32_t i = 0; i < 5; i++) {
+            if (nci_trace_allow(&lim, 1500 + i, &sup) || sup != 0)
+                capped_ok = false;
+        }
+        expect("trace limiter suppresses excess frames within window", capped_ok);
+
+        expect("trace limiter resets on next window and reports suppressed count",
+               nci_trace_allow(&lim, 2000, &sup) && sup == 5);
+        expect("trace limiter handles backwards timestamp safely",
+               nci_trace_allow(&lim, 500, &sup) && sup == 0);
+
+        char hexbuf[64];
+        const uint8_t sample[] = {0x61, 0x06, 0x02, 0x01, 0x00};
+        size_t nhex = nci_format_hex(sample, sizeof(sample), 64, hexbuf, sizeof(hexbuf));
+        expect("nci_format_hex formats exact uppercase hex",
+               nhex == 14 && strcmp(hexbuf, "61 06 02 01 00") == 0);
+        nci_format_hex(sample, sizeof(sample), 3, hexbuf, sizeof(hexbuf));
+        expect("nci_format_hex truncates at max_bytes with ellipsis",
+               strcmp(hexbuf, "61 06 02...") == 0);
+        char tiny[8];
+        nci_format_hex(sample, sizeof(sample), 64, tiny, sizeof(tiny));
+        expect("nci_format_hex respects small output buffer",
+               strlen(tiny) < sizeof(tiny) && strstr(tiny, "...") != nullptr);
     }
 
     printf("\n%s (%d nfc test(s) failed)\n", g_failed ? "FAILED" : "ALL PASS", g_failed);
