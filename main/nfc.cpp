@@ -15,6 +15,7 @@
 #include "cashu.hpp"
 #include "cashu_json.hpp"
 #include "cashu_cbor.hpp"
+#include "keyset.hpp"
 #include "wallet.hpp"
 #include "wallet_store.hpp"
 #include "unit.hpp"

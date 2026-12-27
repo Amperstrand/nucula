@@ -110,13 +110,21 @@ bool blob_is_binary(const char *data, size_t len)
     return len >= 4 && memcmp(data, BLOB_MAGIC, 4) == 0;
 }
 
-char *proofs_to_bin_buf(const std::vector<Proof> &proofs, size_t *len)
+// One body for both containers: `const Proof &` and `const Proof *` items
+// (the second lets a save persist from references before RAM changes — the
+// upstream recovery journal does that — without a wallet-sized copy).
+static inline const Proof &blob_item(const Proof &p) { return p; }
+static inline const Proof &blob_item(const Proof *p) { return *p; }
+
+template <typename ProofPtrs>
+static char *proofs_to_bin(const ProofPtrs &proofs, size_t *len)
 {
     BinWriter w;
     w.raw(BLOB_MAGIC, 4);
     w.u32(unsigned(proofs.size()));
-    for (const Proof &p : proofs) {
+    for (const auto &item : proofs) {
         if (w.oom) break;
+        const Proof &p = blob_item(item);
         w.hex_var(p.id);
         w.i32(p.amount);
         w.hex_var(p.secret);
@@ -148,6 +156,16 @@ char *proofs_to_bin_buf(const std::vector<Proof> &proofs, size_t *len)
     }
     if (len) *len = w.n;
     return w.p;
+}
+
+char *proofs_to_bin_buf(const std::vector<Proof> &proofs, size_t *len)
+{
+    return proofs_to_bin(proofs, len);
+}
+
+char *proofs_to_bin_buf(const std::vector<const Proof *> &proofs, size_t *len)
+{
+    return proofs_to_bin(proofs, len);
 }
 
 bool proofs_from_blob(const char *data, size_t len, std::vector<Proof> &out)

@@ -1,4 +1,7 @@
 #include "wallet.hpp"
+#include "http.h"
+#include <set>
+#include <memory>
 #include "wallet_internal.hpp"
 #include "esp_heap_caps.h"
 #include "wallet_wstat.h"
@@ -10,6 +13,9 @@
 #include <cstring>
 #include <esp_log.h>
 #include <nvs.h>
+#ifdef ESP_PLATFORM
+#include <esp_heap_caps.h>
+#endif
 
 // Per-wallet-slot NVS persistence: mint URL, proof and keyset blobs, and
 // the offline-receive pending-token queue.
@@ -53,25 +59,28 @@ std::string Wallet::load_mint_url_for_slot(int slot)
 
 bool Wallet::erase_nvs()
 {
-    Nvs nvs(NVS_READWRITE);
-    if (!nvs.ok())
+    nvs_handle_t handle;
+    if (nvs_open(NVS_NS, NVS_READWRITE, &handle) != ESP_OK)
         return false;
     char key[16];
     slot_key(key, sizeof(key), "url", nvs_slot_);
-    nvs_erase_key(nvs.get(), key);
+    nvs_erase_key(handle, key);
     slot_key(key, sizeof(key), "proofs", nvs_slot_);
-    nvs_erase_key(nvs.get(), key);
+    nvs_erase_key(handle, key);
+    slot_key(key, sizeof(key), "op", nvs_slot_);
+    nvs_erase_key(handle, key);
     // Legacy single-blob keyset entry
     slot_key(key, sizeof(key), "keys", nvs_slot_);
-    nvs_erase_key(nvs.get(), key);
+    nvs_erase_key(handle, key);
     // Individual keyset entries
     snprintf(key, sizeof(key), "kn_%d", nvs_slot_);
-    nvs_erase_key(nvs.get(), key);
+    nvs_erase_key(handle, key);
     for (int i = 0; i < MAX_KEYSETS; i++) {
         snprintf(key, sizeof(key), "k_%d_%d", nvs_slot_, i);
-        nvs_erase_key(nvs.get(), key);
+        nvs_erase_key(handle, key);
     }
-    esp_err_t err = nvs_commit(nvs.get());
+    esp_err_t err = nvs_commit(handle);
+    nvs_close(handle);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "erase slot %d: commit failed: %s",
                  nvs_slot_, esp_err_to_name(err));
@@ -85,6 +94,16 @@ extern "C" wallet_nvs_stat_t g_wallet_nvs_stat = {};
 
 bool Wallet::save_proofs()
 {
+    // Persist the in-RAM set by reference (upstream's shape: one body for
+    // the set itself and for the recovery journal's before/after lists).
+    std::vector<const Proof*> refs;
+    refs.reserve(proofs_.size());
+    for (const auto& proof : proofs_) refs.push_back(&proof);
+    return save_proofs(refs);
+}
+
+bool Wallet::save_proofs(const std::vector<const Proof*>& proofs)
+{
     if (degraded_) {
         ESP_LOGE(TAG, "save_proofs refused: wallet is DEGRADED (proof load was skipped — saving would overwrite persisted state)");
         g_wallet_nvs_stat.save_fails++;
@@ -97,14 +116,24 @@ bool Wallet::save_proofs()
     // degrading to a RAM-only wallet — the nucula#1 bug class.
     static constexpr size_t PROOFS_BLOB_MAX = 32 * 1024;
 
+    // Proof serialization must not compete with idle TLS buffers for heap
+    // (upstream, with the v3/BLS keysets): drop the cached connections
+    // first.
+    http_close_all();
+
     size_t blob_len = 0;
     // Binary NPB1 form (wallet_blob.cpp): ~half the JSON size, so the
     // save allocation fits at proof counts where the JSON form
     // structurally could not (issue #15). Heap buffer; caller frees.
-    char* blob = cashu::proofs_to_bin_buf(proofs_, &blob_len);
+    char* blob = cashu::proofs_to_bin_buf(proofs, &blob_len);
     if (!blob) {
         ESP_LOGE(TAG, "save_proofs: binary serialization failed (%d proofs) — wallet is RAM-ONLY until this clears",
-                 (int)proofs_.size());
+                 (int)proofs.size());
+#ifdef ESP_PLATFORM
+        ESP_LOGE(TAG, "proof storage heap: %u free, %u largest",
+                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_8BIT),
+                 (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
+#endif
         g_wallet_nvs_stat.save_fails++;
         g_wallet_nvs_stat.last_save_ok = false;
         g_wallet_nvs_stat.last_err = -1;
@@ -151,12 +180,15 @@ bool Wallet::save_proofs()
     g_wallet_nvs_stat.last_save_ok = true;
     g_wallet_nvs_stat.last_err = 0;
     ESP_LOGW(TAG, "[%d] saved %d proofs (%u bytes)",
-             nvs_slot_, (int)proofs_.size(), (unsigned)blob_len);
+             nvs_slot_, (int)proofs.size(), (unsigned)blob_len);
     return true;
 }
 
 bool Wallet::load_proofs()
 {
+    // Upstream's flag mirrors the fork's degraded_ (set by load_from_nvs):
+    // the v3 recovery journal refuses to run on unreadable storage.
+    proof_storage_error_ = true;
     Nvs nvs(NVS_READONLY);
     char key[16];
     slot_key(key, sizeof(key), "proofs", nvs_slot_);
@@ -170,6 +202,7 @@ bool Wallet::load_proofs()
         // device could never receive its first token (bench-proven
         // 2026-10-25: TollGate PoC /pay rejected a valid UNSPENT token
         // while "DEGRADED-READ-ONLY since boot" on a blank NVS).
+        proof_storage_error_ = false;
         ESP_LOGI(TAG, "[%d] no persisted proofs (fresh wallet) — starting empty",
                  nvs_slot_);
         return true;
@@ -205,6 +238,7 @@ bool Wallet::load_proofs()
         return false;
     }
 
+    proof_storage_error_ = false;
     g_wallet_nvs_stat.loaded_proofs = (int)loaded.size();
     proofs_ = std::move(loaded);
     ESP_LOGW(TAG, "[%d] loaded %d proofs from NVS", nvs_slot_, (int)proofs_.size());
@@ -384,6 +418,7 @@ bool Wallet::load_from_nvs()
     // could not afford to load (Codex P1). Fail-stop, loudly.
     if (!proofs_ok) {
         degraded_ = true;
+        proof_storage_error_ = true;
         ESP_LOGE(TAG, "[%d] proof load skipped/failed — wallet DEGRADED-READ-ONLY until reboot (persisted proofs protected)",
                  nvs_slot_);
     }
