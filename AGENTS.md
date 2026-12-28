@@ -145,3 +145,29 @@ Rules for code and agents in this repo:
 
 Env: `CONWRT_LAB` (this registry checkout) and `CONWRT_BENCH` (conwrt-bench
 checkout) are the two paths every hardware-touching tool understands.
+
+## NFC card-emulation gotchas (learned 2026-12-26/27, cashu-nfc-matrix#19)
+
+- **Opening the USB-Serial/JTAG console resets the chip** (rst:0x15). The
+  prompt comes in ~3 s (15 s when the firmware waits for WiFi); with an
+  https mint configured the PN7160 comes up a few seconds AFTER the prompt
+  (keysets are fetched over TLS). Wait for `nfc: PN7160 ready` or poll
+  `status` until `nfc` is no longer `off` before `nfc url|request`, or it
+  answers `error: NFC not available`.
+- **An idle board is a mute Type-4 tag**: it activates for any reader and
+  answers nothing (readers hang, a phone logs `NDEF detection timed out` and
+  does not retry). Present first, then read (#57).
+- **A payer writes NLEN last**: NLEN=0000, the body at offset 2.., then the
+  real NLEN. The length first is parsed at once from a half-written buffer
+  and the tag drops (#57).
+- **Over NFC the wallet takes V3 `cashuA` tokens and refuses V4 `cashuB`**
+  (`token decode failed`), although `stickup` emits V4 (#57). Test a payer
+  with its real default encoding.
+- **The wallet firmware has no OTA slots and no :3232**; flash over USB
+  (`esptool write_flash 0x0 bootloader.bin 0x8000 partition-table.bin
+  0x30000 nucula.bin` keeps NVS). The labgrid place `ccid-nucula` describes
+  the c3-ccid image, not this one.
+- **One field, one poller**: with the ACR1252 (or any reader) in the same
+  field as the phone, nobody talks. The payer cell that works today is the
+  ACR as reader: `cashu-nfc-matrix bench/nucula_acr_read.py` and
+  `bench/nucula_acr_pay.py` (21 sat request → V3 token → redeemed, 4.7 s).
