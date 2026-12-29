@@ -1,6 +1,7 @@
 #include "wallet.hpp"
 #include "cashu_json.hpp"
 #include "wallet_blob.hpp"
+#include "ndef.hpp"
 #include "cashu_cbor.hpp"
 #include "keyset.hpp"
 #include "nutroot_wallet.hpp"
@@ -356,6 +357,59 @@ int main() {
     mint_keyset.id=derive_keyset_id(mint_keyset);fetched=key_fetches;
     assert(large_store_reboot.load_keysets()&&key_fetches==fetched+1);
     assert(!large_store_reboot.keyset_for_id(old_id)->active&&large_store_reboot.active_keyset()->id==mint_keyset.id);
-    printf("PASS: v3 quote locking, mint, NVS reload, swap, send/receive, melt/change, private-data isolation, counter failure/overflow, malformed proofs, lost responses, failed proof save, recovery (%u requests)\n",posts);
+    // ---- NFC receive: the Type-4 tag's file (Amperstrand/nucula#57) ----
+    {
+        ndef_init();
+        uint8_t rsp[300];size_t rl=0;
+        auto x=[&](std::vector<uint8_t> a){rl=0;ndef_handle_apdu(a.data(),a.size(),rsp,&rl);return std::vector<uint8_t>(rsp,rsp+rl);};
+        auto update=[&](int off,const std::vector<uint8_t>&d){std::vector<uint8_t> a={0x00,0xD6,uint8_t(off>>8),uint8_t(off),uint8_t(d.size())};a.insert(a.end(),d.begin(),d.end());return x(a);};
+        const std::vector<uint8_t> SW_OK={0x90,0x00},SW_NOT_FOUND={0x6A,0x82};
+        const std::vector<uint8_t> AID={0x00,0xA4,0x04,0x00,0x07,0xD2,0x76,0x00,0x00,0x85,0x01,0x01,0x00};
+        const std::vector<uint8_t> SEL_NDEF={0x00,0xA4,0x00,0x0C,0x02,0xE1,0x04},SEL_CC={0x00,0xA4,0x00,0x0C,0x02,0xE1,0x03};
+        auto read_file=[&]{std::vector<uint8_t> f;for(size_t o=0;o<ndef_message_len()+2;){size_t n=std::min<size_t>(53,ndef_message_len()+2-o);auto c=x({0x00,0xB0,uint8_t(o>>8),uint8_t(o),uint8_t(n)});assert(c.size()==n+2&&c[n]==0x90);f.insert(f.end(),c.begin(),c.begin()+n);o+=n;}return f;};
+        int calls=0;std::vector<uint8_t> got;
+        ndef_set_receive_callback([&](const uint8_t*d,size_t n){calls++;got.assign(d,d+n);});
+        // Nothing presented: every APDU is refused at once -- no reader waits on a mute tag (#57 item 1).
+        assert(x(AID)==SW_NOT_FOUND&&x(SEL_NDEF)==SW_NOT_FOUND&&x({0x00,0xB0,0x00,0x00,0x02})==SW_NOT_FOUND&&update(0,{0})==SW_NOT_FOUND);
+        // Presented: served as the ACR1252 read it on 2026-12-27 (SELECT AID 9000, the CC, NLEN, the record).
+        assert(ndef_set_message("creqAo2FhFWF1Y3NhdGFz9Q"));
+        assert(x(AID)==SW_OK&&x(SEL_CC)==SW_OK);
+        assert(x({0x00,0xB0,0x00,0x00,0x0F})==std::vector<uint8_t>({0x00,0x0F,0x20,0x00,0x3B,0x00,0x34,0x04,0x06,0xE1,0x04,0x70,0xFF,0x00,0x00,0x90,0x00}));
+        assert(x(SEL_NDEF)==SW_OK&&x({0x00,0xB0,0x00,0x00,0x02})==std::vector<uint8_t>({0x00,0x1E,0x90,0x00})); // 4 + status + "en" + 23
+        ndef_clear_message();assert(x(AID)==SW_NOT_FOUND);
+        // A V4 token as a payer writes it: the board's own NDEF text record of it.
+        Token v4=many_token;v4.memo="V4 over NFC";
+        const std::string tok=serialize_token_v4(v4);assert(tok.compare(0,6,"cashuB")==0&&tok.size()>253); // a long record (payload > 255), as the bench's 981-char token
+        assert(ndef_set_message(tok.c_str())&&x(SEL_NDEF)==SW_OK);
+        const std::vector<uint8_t> file=read_file();assert(file.size()==tok.size()+12&&calls==0);
+        // The standard order (Android Ndef.writeNdefMessage): NLEN 0, the body, the real NLEN last.
+        assert(update(0,{0,0})==SW_OK);
+        for(size_t o=2;o<file.size();o+=32){size_t n=std::min<size_t>(32,file.size()-o);assert(update(o,std::vector<uint8_t>(file.begin()+o,file.begin()+o+n))==SW_OK);assert(calls==0);}
+        assert(update(0,{file[0],file[1]})==SW_OK);assert(calls==1&&got==file);
+        assert(update(0,{file[0],file[1]})==SW_OK&&calls==1); // once per receive
+        // NLEN first (the 2026-12-27 bench failure: parsed after the first chunk): complete only
+        // once every byte the NLEN declares has arrived.
+        assert(x(SEL_NDEF)==SW_OK);assert(update(0,{file[0],file[1]})==SW_OK);
+        for(size_t o=2;o<file.size();o+=32){size_t n=std::min<size_t>(32,file.size()-o);assert(update(o,std::vector<uint8_t>(file.begin()+o,file.begin()+o+n))==SW_OK);assert(calls==1+(o+n==file.size()));}
+        assert(got==file);
+        // A declared length whose body has a hole is not a complete message.
+        assert(x(SEL_NDEF)==SW_OK);assert(update(0,{file[0],file[1]})==SW_OK);
+        assert(update(2,std::vector<uint8_t>(file.begin()+2,file.begin()+34))==SW_OK);
+        assert(update(int(file.size())-10,std::vector<uint8_t>(file.end()-10,file.end()))==SW_OK&&calls==2);
+        // What the tag hands on is the token, and the wallet takes it in V4 (decoder, DLEQ, memo).
+        std::string text;assert(ndef_parse_message(got.data(),got.size(),text)&&text==tok);
+        assert(ndef_extract_cashu_token(text)==tok);
+        assert(ndef_extract_cashu_token(tok+"\n")==tok&&ndef_extract_cashu_token(tok+std::string("\0\0",2))==tok);
+        Token back;assert(deserialize_token(ndef_extract_cashu_token(text).c_str(),back));
+        assert(back.proofs.size()==v4.proofs.size()&&back.memo&&*back.memo==*v4.memo&&back.mint==v4.mint&&back.unit==v4.unit);
+        for(size_t i=0;i<v4.proofs.size();i++){
+            const Proof&a=v4.proofs[i];const Proof&b=back.proofs[i];
+            assert(a.id==b.id&&a.amount==b.amount&&a.secret==b.secret&&a.C==b.C&&bool(a.dleq)==bool(b.dleq));
+            if(a.dleq)assert(a.dleq->e==b.dleq->e&&a.dleq->s==b.dleq->s&&bool(a.dleq->r)==bool(b.dleq->r));
+        }
+        ndef_set_receive_callback(nullptr);ndef_clear_message();
+        puts("PASS: NFC Type-4 file -- idle 6A82, served when presented, NLEN last/first complete only when every declared byte is written, once, V4 token decoded and received");
+    }
+    printf("PASS: v3 quote locking, mint, NVS reload, swap, send/receive, melt/change, private-data isolation, counter failure/overflow, malformed proofs, lost responses, failed proof save, recovery, NFC receive (%u requests)\n",posts);
     secp256k1_context_destroy(ctx);
 }
