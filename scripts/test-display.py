@@ -194,8 +194,11 @@ with tempfile.TemporaryDirectory(prefix="nucula-display-test-") as temp:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(content)
     (root / "test.cpp").write_text(harness)
+    # The model is Rev B: the fork's board.h needs the NUCULAPCB lane
+    # selected, or it falls through to the XIAO pins.
     subprocess.run([
         "c++", "-std=c++17", "-Wall", "-Wextra", "-Werror",
+        "-DCONFIG_NUCULA_BOARD_NUCULAPCB=1",
         "-I" + str(root), "-I" + str(source / "main"),
         str(root / "test.cpp"), str(source / "main/display.cpp"),
         "-o", str(root / "test"),

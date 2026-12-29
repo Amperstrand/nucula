@@ -11,6 +11,10 @@ parser.add_argument("idf", type=Path, help="ESP-IDF repository (for its cJSON so
 args = parser.parse_args()
 
 headers = {
+    # The fork's console.cpp selects its I/O on the SoC capability (the
+    # classic ESP32 lanes ride UART0); the host build takes the C3 path.
+    "sdkconfig.h": "#pragma once\n",
+    "soc/soc_caps.h": "#pragma once\n#define SOC_USB_SERIAL_JTAG_SUPPORTED 1\n",
     "esp_err.h": """
 #pragma once
 typedef int esp_err_t;
@@ -24,6 +28,7 @@ const char *esp_err_to_name(int);
 #include <cstdint>
 #include <cstdlib>
 typedef int BaseType_t;
+typedef int TickType_t;
 #define BIT0 1
 #define portMAX_DELAY 1000
 #define pdMS_TO_TICKS(x) (x)

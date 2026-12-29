@@ -1,5 +1,6 @@
 #include "sdkconfig.h"
 #include "console.h"
+#include "esp_err.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "soc/soc_caps.h"
