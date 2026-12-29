@@ -1,7 +1,6 @@
 #include "ndef.hpp"
 #include <cstring>
 #include <esp_log.h>
-#include <esp_timer.h>
 
 #define TAG "ndef"
 
@@ -58,6 +57,14 @@ static size_t s_ndef_file_len = 0;
 // Incoming receive buffer for UPDATE BINARY
 static uint8_t s_recv_buf[NDEF_MAX_DATA_SIZE];
 static int s_expected_nlen = -1;
+// Which bytes of s_recv_buf the reader has written since the NDEF file
+// was selected (and since it wrote NLEN = 0): one bit per byte. A message
+// is complete only once every byte the NLEN declares has arrived, whatever
+// order the reader writes in (Amperstrand/nucula#57 item 3: a length
+// written first was parsed after the first chunk).
+static uint8_t s_written[NDEF_MAX_DATA_SIZE / 8 + 1];
+static int s_written_end = 0;  // highest written end: a cheap gate
+static bool s_complete = false; // the callback fired; once per receive
 
 static ndef_message_cb_t s_recv_callback;
 
@@ -78,13 +85,19 @@ static bool mem_starts_with(const uint8_t *data, size_t data_len,
     return memcmp(data, prefix, prefix_len) == 0;
 }
 
-static bool has_nonzero_data(const uint8_t *buf, int nlen)
+static void mark_written(int offset, int lc)
 {
-    int end = nlen + 2;
-    if (end > (int)NDEF_MAX_DATA_SIZE) end = (int)NDEF_MAX_DATA_SIZE;
-    for (int i = 2; i < end; i++)
-        if (buf[i] != 0) return true;
-    return false;
+    for (int i = offset; i < offset + lc; i++)
+        s_written[i >> 3] |= (uint8_t)(1u << (i & 7));
+    if (offset + lc > s_written_end) s_written_end = offset + lc;
+}
+
+static bool all_written(int len)
+{
+    if (len > s_written_end) return false;
+    for (int i = 0; i < len; i++)
+        if (!(s_written[i >> 3] & (1u << (i & 7)))) return false;
+    return true;
 }
 
 static void process_complete_message()
@@ -117,7 +130,10 @@ void ndef_init()
 void ndef_reset_receive()
 {
     memset(s_recv_buf, 0, sizeof(s_recv_buf));
+    memset(s_written, 0, sizeof(s_written));
+    s_written_end = 0;
     s_expected_nlen = -1;
+    s_complete = false;
 }
 
 void ndef_set_receive_callback(ndef_message_cb_t cb)
@@ -225,6 +241,7 @@ void ndef_clear_message()
 {
     s_ndef_file_len = 0;
     s_selected = SEL_NONE;
+    s_app_selected = false;
 }
 
 bool ndef_handle_apdu(const uint8_t *apdu, size_t apdu_len,
@@ -240,6 +257,14 @@ bool ndef_handle_apdu(const uint8_t *apdu, size_t apdu_len,
     // SELECT AID
     if (apdu_len >= sizeof(NDEF_AID_SELECT) &&
         mem_starts_with(apdu, apdu_len, NDEF_AID_SELECT, sizeof(NDEF_AID_SELECT))) {
+        if (s_ndef_file_len == 0) {
+            // Nothing is presented: refuse the NDEF application at once,
+            // so no reader waits on a tag that has no file to serve
+            // (Amperstrand/nucula#57 item 1).
+            ESP_LOGI(TAG, "SELECT AID -- nothing presented: 6A82");
+            append_sw(response, response_len, SW_NOT_FOUND);
+            return true;
+        }
         ESP_LOGI(TAG, "SELECT AID");
         s_app_selected = true;
         append_sw(response, response_len, SW_OK);
@@ -340,41 +365,33 @@ bool ndef_handle_apdu(const uint8_t *apdu, size_t apdu_len,
         }
 
         memcpy(s_recv_buf + offset, apdu + 5, lc);
-
         ESP_LOGD(TAG, "UPDATE BINARY off=%d lc=%d", offset, lc);
 
-        // Check for NLEN header at offset 0
-        if (offset == 0 && lc >= 2) {
-            int new_nlen = (s_recv_buf[0] << 8) | s_recv_buf[1];
+        // NLEN = 0 is the reader's "a message follows" (NLEN 0, body, real
+        // NLEN last): whatever was written before belongs to no message.
+        if (offset == 0 && lc >= 2 && s_recv_buf[0] == 0 && s_recv_buf[1] == 0) {
+            memset(s_written, 0, sizeof(s_written));
+            s_written_end = 0;
+            s_expected_nlen = 0;
+        }
+        mark_written(offset, lc);
 
-            if (new_nlen == 0) {
-                s_expected_nlen = 0;
-                ESP_LOGD(TAG, "NLEN header: 0 (init)");
-            } else {
-                s_expected_nlen = new_nlen;
-                ESP_LOGI(TAG, "NLEN header: %d", new_nlen);
-
-                // Check if this single write contains the full message
-                if (offset + lc >= new_nlen + 2) {
-                    append_sw(response, response_len, SW_OK);
-                    process_complete_message();
-                    return true;
-                }
-
-                // Check if body was already written (NLEN=0 then body then final NLEN pattern)
-                if (has_nonzero_data(s_recv_buf, new_nlen)) {
-                    append_sw(response, response_len, SW_OK);
-                    process_complete_message();
-                    return true;
-                }
+        // NLEN is read once both of its bytes have arrived.
+        if (all_written(2)) {
+            int nlen = (s_recv_buf[0] << 8) | s_recv_buf[1];
+            if (nlen != s_expected_nlen) {
+                s_expected_nlen = nlen;
+                if (nlen) ESP_LOGI(TAG, "NLEN: %d", nlen);
             }
-        } else if (s_expected_nlen > 0) {
-            // Body chunk: check if we've reached the expected length
-            if (offset + lc >= s_expected_nlen + 2) {
-                append_sw(response, response_len, SW_OK);
-                process_complete_message();
-                return true;
-            }
+        }
+
+        // Complete only once every byte the NLEN declares has been written,
+        // in whichever order the reader wrote them; and only once.
+        if (!s_complete && s_expected_nlen > 0 && all_written(s_expected_nlen + 2)) {
+            append_sw(response, response_len, SW_OK);
+            s_complete = true;
+            process_complete_message();
+            return true;
         }
 
         append_sw(response, response_len, SW_OK);
@@ -482,11 +499,22 @@ bool ndef_parse_message(const uint8_t *data, size_t len, std::string &text_out)
 // Cashu token extraction (matches Numo's CashuPaymentHelper.extractCashuToken)
 // -------------------------------------------------------------------------
 
+static bool is_base64url(char c)
+{
+    return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+           (c >= '0' && c <= '9') || c == '-' || c == '_';
+}
+
 std::string ndef_extract_cashu_token(const std::string &text)
 {
-    // Direct token
-    if (text.compare(0, 6, "cashuA") == 0 || text.compare(0, 6, "cashuB") == 0)
-        return text;
+    // Direct token, up to the first character a token cannot hold (base64url
+    // after the prefix): a payer may append a newline, and a buffer that was
+    // not completely written is zero-padded behind the text.
+    if (text.compare(0, 6, "cashuA") == 0 || text.compare(0, 6, "cashuB") == 0) {
+        size_t end = 6;
+        while (end < text.size() && is_base64url(text[end])) end++;
+        return text.substr(0, end);
+    }
 
     // URL fragment: #token=cashu...
     size_t frag = text.find("#token=cashu");
