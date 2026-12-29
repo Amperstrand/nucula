@@ -1,5 +1,6 @@
 #include "wallet.hpp"
 #include "cashu_json.hpp"
+#include "wallet_blob.hpp"
 #include "cashu_cbor.hpp"
 #include "keyset.hpp"
 #include "nutroot_wallet.hpp"
@@ -292,9 +293,35 @@ int main() {
     Wallet large_reboot("https://mint.test",ctx,2);
     assert(large_reboot.load_from_nvs()&&large_reboot.balance()==11&&!large_reboot.has_pending_operation());
     const std::string saved_large=disk.at("proofs_2").bytes;
+    // fork: proofs persist in the binary NPB2 form (wallet_blob.cpp), which
+    // allocates no cJSON nodes; there a save fails through the NVS commit.
+    const bool binary_blob=cashu::blob_is_binary(saved_large.data(),saved_large.size());
+    if(binary_blob) {
+        // Images before this merge wrote NPB1 (no spend_info): they keep
+        // loading; NPB2 round-trips spend_info and rejects a truncated tail.
+        std::vector<Proof> blob_proofs;
+        assert(proofs_from_blob(saved_large.data(),saved_large.size(),blob_proofs)&&blob_proofs.size()==large_reboot.proofs().size());
+        assert(blob_proofs[0].spend_info==large_reboot.proofs()[0].spend_info);
+        std::string truncated=saved_large;truncated.pop_back();
+        assert(!proofs_from_blob(truncated.data(),truncated.size(),blob_proofs));
+        std::string npb1("NPB1",4);npb1.push_back('\x01');npb1.append("\0\0\0",3); // one proof
+        auto npb_field=[&](const std::string& hex) {
+            unsigned char bytes[512];size_t n=hex.size()/2;
+            assert(n<=sizeof(bytes)&&hex_to_bytes(hex.c_str(),bytes,n)==1);
+            npb1.push_back(char(n));npb1.push_back(char(n>>8));npb1.append(reinterpret_cast<char*>(bytes),n);
+        };
+        const Proof& first=large_reboot.proofs().front();
+        npb_field(first.id);
+        unsigned amount=unsigned(first.amount);
+        for(int i=0;i<4;i++) npb1.push_back(char(amount>>(8*i)));
+        npb_field(first.secret);npb_field(first.C);npb1.push_back('\0');npb1.push_back('\0');npb1.push_back('\0');
+        assert(proofs_from_blob(npb1.data(),npb1.size(),blob_proofs)&&blob_proofs.size()==1);
+        assert(blob_proofs[0].secret==first.secret&&!blob_proofs[0].spend_info&&blob_proofs[0].amount==first.amount);
+    }
     allocation_countdown=0;cJSON_Hooks hooks={failing_allocate,free};cJSON_InitHooks(&hooks);
+    fail_commit=binary_blob;
     assert(!large_reboot.clear_proofs());
-    cJSON_InitHooks(nullptr);allocation_countdown=-1;
+    fail_commit=false;cJSON_InitHooks(nullptr);allocation_countdown=-1;
     assert(large_reboot.balance()==11&&disk.at("proofs_2").bytes==saved_large);
     std::vector<Proof> parsed;std::vector<Keyset> parsed_keys;
     assert(!proofs_from_json("[] trailing",parsed)&&!keysets_from_json("[] trailing",parsed_keys));
@@ -305,11 +332,15 @@ int main() {
     std::vector<Proof> one_proof{large_store.proofs().front()};
     for(int fail_at : {0,120,600}) {
         allocation_countdown=fail_at;cJSON_InitHooks(&hooks);
+        fail_commit=binary_blob;
         assert(!large_store.remove_proofs(one_proof));
-        cJSON_InitHooks(nullptr);allocation_countdown=-1;
+        fail_commit=false;cJSON_InitHooks(nullptr);allocation_countdown=-1;
         assert(large_store.balance()==25);
     }
-    assert(large_store.remove_proofs(one_proof)&&disk.at("proofs_2").bytes.size()>8192);
+    assert(large_store.remove_proofs(one_proof));
+    // The legacy JSON blob written above migrates on the first save.
+    assert(binary_blob?cashu::blob_is_binary(disk.at("proofs_2").bytes.data(),disk.at("proofs_2").bytes.size())
+                       :disk.at("proofs_2").bytes.size()>8192);
     Wallet large_store_reboot("https://mint.test",ctx,2);
     assert(large_store_reboot.load_from_nvs()&&large_store_reboot.balance()==24);
     assert(wallet.generate_outputs({8},mint_keyset.id,many));

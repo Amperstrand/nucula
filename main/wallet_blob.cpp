@@ -16,8 +16,12 @@
 //       are 32-char (16 B). Length prefixes stay for safety.
 //     u16 witness_len | witness bytes
 //
-// The loader dispatches on the magic; JSON blobs (legacy) keep loading,
-// and the first successful save rewrites the wallet in binary form.
+// "NPB2" (v2, after the upstream merge) appends to every proof:
+//     u16 spend_info_len | spend_info bytes
+// upstream's v3 keysets spend a proof through its spend_info
+// (nutroot_wallet.cpp), so it has to survive a reboot like the JSON form
+// kept it. NPB1 blobs keep loading; the first successful save rewrites the
+// wallet in NPB2, the same migration the JSON blobs (legacy) take.
 
 #include "wallet_blob.hpp"
 
@@ -28,6 +32,7 @@
 namespace cashu {
 
 static const char BLOB_MAGIC[4] = {'N', 'P', 'B', '1'};
+static const char BLOB_MAGIC_V2[4] = {'N', 'P', 'B', '2'};
 #define TAG "wallet_blob"
 
 struct BinWriter {
@@ -107,7 +112,8 @@ struct BinReader {
 
 bool blob_is_binary(const char *data, size_t len)
 {
-    return len >= 4 && memcmp(data, BLOB_MAGIC, 4) == 0;
+    return len >= 4 && (memcmp(data, BLOB_MAGIC, 4) == 0 ||
+                        memcmp(data, BLOB_MAGIC_V2, 4) == 0);
 }
 
 // One body for both containers: `const Proof &` and `const Proof *` items
@@ -120,7 +126,7 @@ template <typename ProofPtrs>
 static char *proofs_to_bin(const ProofPtrs &proofs, size_t *len)
 {
     BinWriter w;
-    w.raw(BLOB_MAGIC, 4);
+    w.raw(BLOB_MAGIC_V2, 4);
     w.u32(unsigned(proofs.size()));
     for (const auto &item : proofs) {
         if (w.oom) break;
@@ -145,6 +151,13 @@ static char *proofs_to_bin(const ProofPtrs &proofs, size_t *len)
         if (p.witness) {
             w.u16(unsigned(p.witness->size()));
             w.raw(p.witness->data(), p.witness->size());
+        } else {
+            w.u16(0);
+        }
+        if (p.spend_info) {
+            if (p.spend_info->size() > 0xFFFF) { w.oom = true; break; }
+            w.u16(unsigned(p.spend_info->size()));
+            w.raw(p.spend_info->data(), p.spend_info->size());
         } else {
             w.u16(0);
         }
@@ -174,6 +187,7 @@ bool proofs_from_blob(const char *data, size_t len, std::vector<Proof> &out)
     if (!blob_is_binary(data, len)) return false;
     BinReader r{data, 0, len};
     r.n = 4;
+    const bool has_spend_info = memcmp(data, BLOB_MAGIC_V2, 4) == 0;
     unsigned count = r.u32v();
     // Bound by the blob's own size first: a corrupted count must not
     // drive a giant reserve (the OOM-abort boot-loop class). The minimal
@@ -201,6 +215,15 @@ bool proofs_from_blob(const char *data, size_t len, std::vector<Proof> &out)
             ws.resize(wlen);
             if (!r.take(wlen, ws.data())) break;
             p.witness = std::move(ws);
+        }
+        if (has_spend_info) {
+            unsigned slen = r.u16v();
+            if (slen) {
+                std::string si;
+                si.resize(slen);
+                if (!r.take(slen, si.data())) break;
+                p.spend_info = std::move(si);
+            }
         }
         if (r.bad || p.id.empty() || p.C.empty()) return false;
         out.push_back(std::move(p));

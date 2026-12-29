@@ -122,7 +122,7 @@ bool Wallet::save_proofs(const std::vector<const Proof*>& proofs)
     http_close_all();
 
     size_t blob_len = 0;
-    // Binary NPB1 form (wallet_blob.cpp): ~half the JSON size, so the
+    // Binary NPB2 form (wallet_blob.cpp): ~half the JSON size, so the
     // save allocation fits at proof counts where the JSON form
     // structurally could not (issue #15). Heap buffer; caller frees.
     char* blob = cashu::proofs_to_bin_buf(proofs, &blob_len);
@@ -228,8 +228,8 @@ bool Wallet::load_proofs()
     }
 
     std::vector<Proof> loaded;
-    // Dispatch on the magic: NPB1 binary (current) or JSON (legacy —
-    // the first successful save migrates the wallet to binary).
+    // Dispatch on the magic: NPB1/NPB2 binary or JSON (legacy — the
+    // first successful save migrates the wallet to the current NPB2).
     bool parsed = cashu::blob_is_binary(blob.data(), blob.size())
         ? cashu::proofs_from_blob(blob.data(), blob.size(), loaded)
         : proofs_from_json(blob.c_str(), loaded);
