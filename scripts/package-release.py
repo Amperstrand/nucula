@@ -40,7 +40,11 @@ def package(build, output, commit):
             break
         magic, kind, sub, offset, size, label, flags = struct.unpack("<HBBII16sI", entry)
         entries.append((kind, sub, offset, size, label.rstrip(b"\0")))
-    if entries != [(1, 2, 0x9000, 0x26000, b"nvs"), (1, 1, 0x2F000, 0x1000, b"phy_init"), (0, 0, 0x30000, 0x1D0000, b"factory_v2")]:
+    # The nucula v2 wallet layout, then the fork's coredump partition after the
+    # app (partitions.csv; sdkconfig.defaults dumps panics there). It touches
+    # nothing the wallet stores: NVS, phy_init and factory_v2 are as upstream.
+    if entries != [(1, 2, 0x9000, 0x26000, b"nvs"), (1, 1, 0x2F000, 0x1000, b"phy_init"), (0, 0, 0x30000, 0x1D0000, b"factory_v2"),
+                   (1, 3, 0x3F0000, 0x10000, b"coredump")]:
         raise ValueError("Partition table does not match the nucula v2 wallet layout")
     images = []
     for offset, filename in flash_files.items():

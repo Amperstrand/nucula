@@ -36,7 +36,8 @@ class PackageTest(unittest.TestCase):
         image[200:208] = b'@NUCULA '
         for name in ['bootloader.bin', 'nucula.bin']:
             (self.build / name).write_bytes(image)
-        table = b''.join(struct.pack('<HBBII16sI', 0x50aa, kind, sub, offset, size, label, 0) for kind, sub, offset, size, label in [(1,2,0x9000,0x26000,b'nvs'), (1,1,0x2f000,0x1000,b'phy_init'), (0,0,0x30000,0x1d0000,b'factory_v2')])
+        # the fork's partitions.csv: the nucula v2 wallet layout, then its coredump partition
+        table = b''.join(struct.pack('<HBBII16sI', 0x50aa, kind, sub, offset, size, label, 0) for kind, sub, offset, size, label in [(1,2,0x9000,0x26000,b'nvs'), (1,1,0x2f000,0x1000,b'phy_init'), (0,0,0x30000,0x1d0000,b'factory_v2'), (1,3,0x3f0000,0x10000,b'coredump')])
         (self.build / 'partition-table.bin').write_bytes(table)
     def write_args(self):
         (self.build / 'flasher_args.json').write_text(json.dumps(self.args))
@@ -67,6 +68,12 @@ class PackageTest(unittest.TestCase):
     def test_legacy_storage_layout_refused(self):
         path = self.build / 'partition-table.bin'
         path.write_bytes(path.read_bytes().replace(b'factory_v2', b'factory\0\0\0'))
+        with self.assertRaisesRegex(ValueError, 'Partition table'):
+            self.package()
+    def test_wallet_partition_moved_refused(self):
+        # a coredump entry is the fork's; a wallet partition at another offset is not
+        path = self.build / 'partition-table.bin'
+        path.write_bytes(path.read_bytes().replace(struct.pack('<I', 0x9000), struct.pack('<I', 0xA000), 1))
         with self.assertRaisesRegex(ValueError, 'Partition table'):
             self.package()
     def test_embedded_version_must_match(self):
