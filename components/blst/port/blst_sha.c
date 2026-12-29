@@ -1,7 +1,14 @@
 /* SHA compression adapter. Only the compression function changes; blst's
  * padding, XMD expansion and protocol domain separation are untouched. */
+#if __has_include("sdkconfig.h")
+#include "sdkconfig.h"
+#endif
 #include "blst_mpi.h"
-#if defined(ESP_PLATFORM)
+/* The digest-state resume functions below belong to the ESP32-C3's
+ * parallel-engine SHA port; the classic ESP32's core port does not export
+ * them. As in blst_mpi.c, every other target keeps the portable software
+ * path (blst's own compression when blst_esp_sha256_blocks returns 0). */
+#if defined(ESP_PLATFORM) && defined(CONFIG_IDF_TARGET_ESP32C3)
 #include <stdbool.h>
 #include <string.h>
 #include "sha/sha_core.h"
