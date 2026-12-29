@@ -24,6 +24,7 @@
 #include "wallet_store.hpp"
 #include "cashu_json.hpp"
 #include "ui.h"
+#include "web_setup.h"
 
 #define TAG "nucula"
 
@@ -45,6 +46,12 @@ static void wifi_drain_task(void *)
                             pdFALSE, pdTRUE, portMAX_DELAY);
         /* Settle: give the IP stack a moment before the first HTTP. */
         vTaskDelay(pdMS_TO_TICKS(2000));
+
+        for (int i = 0; i < MAX_MINTS; ++i) {
+            wallet_store_guard guard;
+            auto *w = wallet_store_get(i);
+            if (w && w->has_pending_operation()) w->recover_pending_operation();
+        }
 
         TickType_t backoff = pdMS_TO_TICKS(5000);
         const TickType_t backoff_max = pdMS_TO_TICKS(60000);
@@ -98,19 +105,26 @@ static void wifi_drain_task(void *)
 extern "C" void app_main(void)
 {
     ESP_LOGI(TAG, "nucula cashu wallet");
+    if (i2c_bus_init() != ESP_OK)
+        ESP_LOGW(TAG, "I2C unavailable");
+    display_init(i2c_bus_get());
+    display_text(28, 20, "nucula", 2);
+    display_text(34, 42, "Starting...", 1);
+    display_update();
 
     // NVS backs the wallet itself (proofs, seed, keysets) — bring it up
     // first and independently of WiFi.
     esp_err_t nvs_err = nvs_flash_init();
-    if (nvs_err == ESP_ERR_NVS_NO_FREE_PAGES ||
-        nvs_err == ESP_ERR_NVS_NEW_VERSION_FOUND) {
-        ESP_LOGW(TAG, "NVS needs erase (%s)", esp_err_to_name(nvs_err));
-        if (nvs_flash_erase() == ESP_OK)
-            nvs_err = nvs_flash_init();
+    if (nvs_err != ESP_OK) {
+        // Never erase a wallet during setup or a firmware update. Leave USB
+        // diagnostics available, but do not run a wallet without persistence.
+        console_init(NULL);
+        web_setup_register(false);
+        console_start();
+        console_notify("NVS unavailable (%s); wallet stopped, storage preserved.\r\n",
+                       esp_err_to_name(nvs_err));
+        return;
     }
-    if (nvs_err != ESP_OK)
-        ESP_LOGE(TAG, "NVS init failed: %s — wallet persistence disabled",
-                 esp_err_to_name(nvs_err));
 
     http_init();
 
@@ -126,6 +140,7 @@ extern "C" void app_main(void)
     commands_wallet_register();
     commands_seed_register();
     commands_system_register();
+    web_setup_register(true);
 
     secp256k1_context *ctx = secp256k1_context_create(SECP256K1_CONTEXT_NONE);
     if (!ctx) {
@@ -143,7 +158,6 @@ extern "C" void app_main(void)
         ESP_LOGE(TAG, "wallet store init failed");
         return;
     }
-    console_start();
 
 #if CONFIG_NUCULA_SELFTEST_ON_BOOT
     crypto_run_tests(ctx);
@@ -165,26 +179,23 @@ extern "C" void app_main(void)
     // from other tasks never hit the lazy NVS load.
     cashu::Wallet::default_unit();
 
+    console_start();
+    // Reserve the recovery task's stack before HTTP/keyset allocations fragment the heap.
+    if (xTaskCreate(wifi_drain_task, "wifi_drain", NUCULA_TASK_STACK_WIFI_DRAIN,
+                    NULL, NUCULA_TASK_PRIO_WIFI_DRAIN, NULL) != pdPASS)
+        ESP_LOGE(TAG, "failed to create wallet recovery task");
+
     if (wifi_is_connected()) {
         for (int i = 0; i < MAX_MINTS; i++) {
+            wallet_store_guard guard;
             auto *w = wallet_store_get(i);
             if (!w) continue;
+            if (w->has_pending_operation()) w->recover_pending_operation();
             if (!w->load_keysets())
                 ESP_LOGW(TAG, "failed to refresh keysets for [%d]", i);
         }
     }
 
-
-    xTaskCreate(wifi_drain_task, "wifi_drain", NUCULA_TASK_STACK_WIFI_DRAIN,
-                NULL, NUCULA_TASK_PRIO_WIFI_DRAIN, NULL);
-
-    // Shared I2C bus for display, keypad, and NFC. Each driver probes for
-    // its device and disables itself when absent, so a bare module still
-    // boots into a fully working console + wallet.
-    if (i2c_bus_init() != ESP_OK)
-        ESP_LOGW(TAG, "I2C bus init failed; display/keypad/NFC disabled");
-
-    display_init(i2c_bus_get());
 
     if (keypad_init(i2c_bus_get()) == ESP_OK) {
         keypad_start_task();

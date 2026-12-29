@@ -1,5 +1,6 @@
 #include "sdkconfig.h"
 #include "console.h"
+#include "esp_err.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "soc/soc_caps.h"
@@ -55,6 +56,18 @@ static esp_err_t io_driver_install(size_t tx, size_t rx)
 }
 #endif
 
+// Bounded wait for callers that must finish even with USB disconnected
+// (console_notify from the NFC task); io_write above blocks for portMAX_DELAY
+// on the USB path. (fork: UART0 on classic ESP32, where there is no JTAG.)
+static int io_write_bounded(const void *buf, size_t len, TickType_t timeout)
+{
+#if !SOC_USB_SERIAL_JTAG_SUPPORTED
+    return uart_write_bytes(CONSOLE_UART_NUM, buf, len);
+#else
+    return usb_serial_jtag_write_bytes(buf, len, timeout);
+#endif
+}
+
 #define MAX_COMMANDS 32
 
 struct command_entry {
@@ -102,7 +115,7 @@ void console_notify(const char *fmt, ...)
 
     // The driver bounds both its mutex and buffer waits. Never use
     // portMAX_DELAY here: NFC must finish even with USB disconnected.
-    usb_serial_jtag_write_bytes(buf, strlen(buf), pdMS_TO_TICKS(50));
+    io_write_bounded(buf, strlen(buf), pdMS_TO_TICKS(50));
 }
 
 static void cmd_help(const char *arg)
@@ -159,6 +172,7 @@ static void console_task(void *arg)
 {
     (void)arg;
     int pos = 0;
+    bool private_line = false;
 
     vTaskDelay(pdMS_TO_TICKS(500));
     console_print("\r\nnucula> ");
@@ -186,7 +200,9 @@ static void console_task(void *arg)
                 console_print("\r\n");
                 s_con.line_buffer[pos] = '\0';
                 parse_and_run(s_con.line_buffer);
+                memset(s_con.line_buffer, 0, s_con.max_line_length);
                 pos = 0;
+                private_line = false;
                 console_print("nucula> ");
             } else if (c == 127 || c == '\b') {
                 flush_echo(i);
@@ -198,10 +214,18 @@ static void console_task(void *arg)
                 flush_echo(i);
                 console_print("^C\r\n");
                 pos = 0;
+                private_line = false;
+                memset(s_con.line_buffer, 0, s_con.max_line_length);
                 console_print("nucula> ");
             } else if (pos < (int)s_con.max_line_length - 1) {
                 s_con.line_buffer[pos++] = c;
-                if (echo_from < 0)
+                // The web protocol carries credentials. Stop echoing as soon
+                // as its prefix is complete, even across USB packet boundaries.
+                if (pos == 4 && memcmp(s_con.line_buffer, "web ", 4) == 0) {
+                    flush_echo(i);
+                    private_line = true;
+                }
+                if (!private_line && echo_from < 0)
                     echo_from = i;
             } else {
                 flush_echo(i);  // line full: swallow without echo
